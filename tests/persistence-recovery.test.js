@@ -2612,6 +2612,32 @@ test('RISK BACKUP FILE RESTORE: while sign-in state is unknown, an account-bound
   });
  }
 });
+// #2502 review NB4: a board that belongs to an account can be out of date
+// while signed out. Undo of a signed-out restore put back that older board and
+// recorded the file's tasks it lacked as deleted, so signing in deleted a task
+// another device had added. A signed-out restore under an account pushes no
+// Undo frame: the preview says Undo can't undo it, Undo changes nothing, and
+// signing in keeps the other device's task.
+test('RISK BACKUP FILE RESTORE: signed out, a restore on a board that belongs to an account says Undo cannot undo it, and signing in keeps a task another device added',async t=>{
+ const {IDBFactory}=await import('fake-indexeddb'),ACCOUNT='owner@example.test';
+ const board=syncState({tasks:[syncTask('b-1-2502','Board task')],syncAccount:ACCOUNT,syncRev:6,syncDirty:false});
+ const remote=syncState({tasks:[syncTask('b-1-2502','Board task'),{...syncTask('t-new-2502','Added on another device'),createdAt:2}]});
+ const h=makeSyncHarness({remote,rev:7,delayMs:1}),backend=Object.assign(h.factory(),{user:null,status:'signed-out',errorStage:null,errorCode:null});
+ const target=await loadBackupFileFixtureApp({seedStorage:{[SYNC_STORE_KEY]:JSON.stringify(board),[LOCAL_HEAD_KEY]:JSON.stringify(board)},indexedDBProvider:new IDBFactory(),deviceDbName:'bound-signed-out-undo-2502-'+Date.now(),deviceOpenTimeoutMs:30000,cloudSyncFactory:()=>backend});
+ t.after(()=>target.dispose());await prepareBackupFileFixtureSource(target);
+ const incoming=JSON.parse(target.ctx.currentBoardExportPayload());incoming.tasks.push({...syncTask('t-new-2502','Added on another device'),createdAt:2});
+ assert.equal(await pasteIntoRestore2247(target,JSON.stringify(incoming)),true,'Restore previews the other device export: '+target.shim.document.getElementById('toast').textContent);
+ assert.match(target.shim.document.getElementById('modalRoot').innerHTML,/Undo can’t undo this restore; the board you have now stays in Settings backups\./,'the preview says Undo cannot undo it');
+ assert.equal(await target.ctx.onAction('confirm-file-restore',{}),true,'Restore applies it: '+target.shim.document.getElementById('toast').textContent);
+ const restored=JSON.stringify(target.ctx.state);
+ assert.equal(await target.ctx.onAction('undo',{}),false,'Undo does not undo the restore');
+ assert.equal(JSON.stringify(target.ctx.state),restored,'the restored board is unchanged');
+ assert.deepEqual(h.calls,[],'nothing is read from or sent to the cloud while signed out');
+ backend.user=ACCOUNT;backend.status='ok';await target.ctx.cloudPull();await syncSettle(15);
+ assert.equal(h.calls[0],'pull','the sign-in reads the cloud first');
+ assert.deepEqual(['b-1-2502','t-new-2502'].filter(id=>!h.remoteState().tasks.some(task=>task.id===id)),[],'the account cloud keeps both tasks, the other device one included');
+ assert.deepEqual(['b-1-2502','t-new-2502'].filter(id=>!target.ctx.state.tasks.some(task=>task.id===id)),[],'and so does this device');
+});
 test('RISK BACKUP FILE RESTORE: signed in to its account, a large board file restores with its tasks, decisions, History order, deletion and clear records and decision baseline',async t=>{
  const {IDBFactory}=await import('fake-indexeddb'),{ACCOUNT,file,exported}=await signedInLargeBoardFile2247();
  const at=Date.now(),initial=syncState({contexts:[{id:'home',name:'Home',active:true}],tasks:[{...syncTask('signed-in-target-2247','Signed-in board before restore'),ctx:['home']}],listOpen:true,seenQuickStart:true,syncAccount:ACCOUNT,syncRev:4,syncDirty:false});
