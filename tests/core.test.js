@@ -44100,11 +44100,11 @@ test('Changelog #2501: the December 2 notes say Restore works signed out and the
  assert.equal(signedOut.length,1,'one bullet is about Restore while signed out');
  assert.match(signedOut[0],/A file or pasted board restores on this device only, and nothing is uploaded while you’re signed out/,'it says nothing is uploaded');
  assert.match(signedOut[0],/including for a file that asks which ratings to use/,'it covers the ratings choice');
- assert.match(signedOut[0],/A board that belongs to an account keeps it\. A board with no account takes the account the file’s decisions belong to, and Undo brings its own tasks back under that account\. Signing in to that account later checks the board against the cloud/,'it says which account the board has, and that Undo works');
+ assert.match(signedOut[0],/A board that belongs to an account keeps it\. A board with no account takes the account the file’s decisions belong to; Undo can’t undo that restore, and the board from before it stays in Settings backups\. Signing in to that account later checks the board against the cloud/,'it says which account the board has, and that Undo cannot undo it');
  assert.match(signedOut[0],/While the app is still connecting, or couldn’t connect when it opened, a board or file that belongs to an account still waits for the cloud\./,'its limit stays with it');
  const answer=html.match(/<dt>Can I restore a backup while signed out\?<\/dt><dd>([^<]*)<\/dd>/)?.[1]||'';
  assert.match(answer,/^Yes\. Signed out, a file or pasted board restores on this device only, and nothing is uploaded while you’re signed out\./,'Help says Restore works signed out');
- assert.match(answer,/A board that belongs to an account keeps it\. A board with no account takes the account the file’s decisions belong to, as a board does after you sign out of it, and Undo brings its own tasks back under that account\./,'Help says which account the board has, and that Undo works');
+ assert.match(answer,/A board that belongs to an account keeps it\. A board with no account takes the account the file’s decisions belong to, as a board does after you sign out of it\. Undo can’t undo that restore; the board from before it stays in Settings backups\./,'Help says which account the board has, and that Undo cannot undo it');
  assert.match(answer,/While the app is still connecting, or couldn’t connect when it opened, a board or file that belongs to an account waits for the cloud\.$/,'Help gives the limit');
  assert.ok(answer.split(/\s+/).length<=130,'the answer stays within the 130-word limit');
 });

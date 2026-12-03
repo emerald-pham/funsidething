@@ -2538,30 +2538,33 @@ test('RISK BACKUP FILE RESTORE: signed out, a board that belongs to an account r
  assert.deepEqual({account:target.ctx.state.syncAccount,rev:target.ctx.state.syncRev,dirty:target.ctx.state.syncDirty},{account:ACCOUNT,rev:6,dirty:true},'it keeps its account and revision and is marked unsent');
  assert.deepEqual(h.calls,[],'nothing is read from or sent to the cloud');
 });
-// #2501 review B1: Undo of that signed-out restore did nothing and emptied
-// the Undo history, because the board's owner had changed from no account to
-// the file's. Undo brings back the board's own tasks and answers under the
-// account it now has, as Undo does after a first sign-in, and archives the
-// restored file's decisions; nothing goes to the cloud.
-test('RISK BACKUP FILE RESTORE: signed out, Undo after a file restore gives a board with no account its own tasks and answers back, under the file account, and uploads nothing',async t=>{
- const {ACCOUNT,file,exported}=await signedInLargeBoardFile2247(),{h,backend}=signedOutCloud2501(exported);
- const {target,answers}=await signedOutGuestBoard2501(t,backend,'signed-out-file-restore-undo-2501');
- const ownTasks=target.ctx.state.tasks.map(task=>task.id);
+// #2502 review: a signed-out restore that gives a board with no account the
+// file's account can't be undone. Making Undo put the old board back under
+// that account recorded the file's tasks as deleted there, and signing in
+// then deleted them from the account's cloud on every device. So the preview
+// says Undo can't undo it, Undo changes nothing (also after signing in), and
+// signing in to that account keeps every task its cloud holds, including one
+// only the cloud has.
+test('RISK BACKUP FILE RESTORE: signed out, a restore that gives a board with no account the file account says Undo cannot undo it, Undo changes nothing, and signing in keeps every task in the account cloud',async t=>{
+ const {ACCOUNT,file,exported}=await signedInLargeBoardFile2247();
+ const remote=JSON.parse(JSON.stringify(exported));remote.tasks.push({...syncTask('cloud-only-2502','Only in the account cloud'),createdAt:Date.now()});
+ const {h,backend}=signedOutCloud2501(remote);
+ const {target}=await signedOutGuestBoard2501(t,backend,'signed-out-file-restore-undo-2502');
  assert.equal(await pasteIntoRestore2247(target,file),true,'Restore previews the board file: '+target.shim.document.getElementById('toast').textContent);
+ assert.match(target.shim.document.getElementById('modalRoot').innerHTML,/Undo can’t undo this restore; the board you have now stays in Settings backups\./,'the preview says Undo cannot undo it');
  assert.equal(await target.ctx.onAction('confirm-file-restore',{}),true,'Restore applies it: '+target.shim.document.getElementById('toast').textContent);
- assert.equal(target.ctx.state.syncAccount,ACCOUNT,'fixture: the restored board takes the file account');
- assert.equal(await target.ctx.onAction('undo',{}),true,'Undo undoes the restore: '+target.shim.document.getElementById('toast').textContent);
- const state=target.ctx.state;
- assert.deepEqual(state.tasks.map(task=>task.id),ownTasks,'the board own tasks are back');
- assert.equal(state.syncAccount,ACCOUNT,'the board keeps the account it took');
- assert.deepEqual(answers.map(event=>event.id).filter(id=>!(state.decisionEvents||[]).some(event=>event.id===id)),[],'the board own answers are back');
- const archived=(state.decisionBaseline.replacement||[]).flatMap(receipt=>receipt.facts.map(fact=>fact.id));
- assert.deepEqual(exported.decisionEvents.map(event=>event.id).filter(id=>!archived.includes(id)),[],'the restored file decisions are archived with the Undo');
- assert.equal(vm.runInContext('decisionEvidenceIssue(state,state.syncAccount)',target.ctx),null,'the app accepts the decision history after Undo');
- assert.equal(vm.runInContext('decisionProjectionIssue(state)',target.ctx),null,'and can project it');
- assert.equal(state.syncDirty,true,'it is still unsent, for the next sign-in');
- await prepareBackupFileFixtureSource(target);// the board after Undo is the saved board on this device
- assert.deepEqual(h.calls,[],'nothing is read from or sent to the cloud');
+ const restored=JSON.stringify(target.ctx.state);
+ assert.equal(await target.ctx.onAction('undo',{}),false,'Undo does not undo the restore');
+ assert.equal(JSON.stringify(target.ctx.state),restored,'the restored board is unchanged');
+ assert.ok((await target.ctx.window.ScannerDeviceStore.listBackups()).some(row=>row.kind==='before-file-restore'),'the board from before stays in Settings backups');
+ assert.deepEqual(h.calls,[],'nothing is read from or sent to the cloud while signed out');
+ backend.user=ACCOUNT;backend.status='ok';await target.ctx.cloudPull();await syncSettle(15);
+ assert.equal(h.calls[0],'pull','the sign-in reads the cloud first');
+ assert.equal(await target.ctx.onAction('undo',{}),false,'after signing in, Undo still does not undo the restore');
+ await syncSettle(15);
+ const ids=remote.tasks.map(task=>task.id),cloud=h.remoteState().tasks.map(task=>task.id);
+ assert.deepEqual(ids.filter(id=>!cloud.includes(id)),[],'every task the account cloud held is still there, the cloud-only one included');
+ assert.deepEqual(ids.filter(id=>!target.ctx.state.tasks.some(task=>task.id===id)),[],'and on this device');
 });
 // #2501 review B2: the holds that stay. While the app can't tell whether an
 // account is signed in (its cloud session is still starting, or its start
