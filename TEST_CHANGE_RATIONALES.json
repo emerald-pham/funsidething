@@ -25692,5 +25692,39 @@
       "command": "See the #2479, #2414, #2492 and #2493 entries above.",
       "failure": "Record 2026-11-26T10-13-45-096Z-2e4d5287-f163-423a-a0b2-79a0ab0bc223 (preimplementation-red): both tests fail with 'locator.click: Timeout 30000ms exceeded' on '#modalRoot [data-act=\"close-modal\"]', the call log showing '<dialog open=\"\" id=\"motionDialog\" class=\"motion-dialog\" ...> intercepts pointer events' (core.test.js 24244 and 24270). Record 2026-11-26T10-15-23-070Z-a9c31d77-0069-4012-8908-49a49585caae (green): 2 pass, 0 fail, 0 skipped, each in Chromium and WebKit; 36 of 36 passed in three rounds of six concurrent runs. | Record 2026-11-26T10-17-54-912Z-718537f4: 'the deadline rejects no earlier than its 50ms by performance.now(): 48.78354200000001'. Load baseline on main, record 2026-11-26T10-15-12-319Z-29283bd6: 6 failed of 30, each 'the earned action stall reaches the original single 20s limit' at 19999ms. After the fix: record 2026-11-26T10-18-04-681Z-0c1040ba (both fixture tests pass) and record 2026-11-26T10-18-37-348Z-6cf3c75a (0 failed of 30 six at a time, minimum 20000ms). Mutation, action budget 20000 to 19000 in the consumer: record 2026-11-26T10-21-22-279Z-e68b19f1, the fixture test fails at 19003ms. | Record 2026-11-26T10-17-36-450Z-d7645c52: 'chromium: 60 answers allocated 894 rank buffers, above 480' and 'webkit: 60 answers allocated 894 rank buffers, above 480'; Chromium grew 187 MiB that run. The issue records Chromium growth of 176, 200, 199 and 169 MiB on 49c89b54 and #2490. After the change: GREEN record 2026-11-26T10-50-08-002Z-2660ccb9 (894 buffers, Chromium 185 MiB, WebKit 337 MiB); sensitivity record 2026-11-26T10-36-12-052Z-5f059887 on a copy with one extra fresh set fails 'above 1374' in both engines. #2493: Record 2026-11-26T10-15-59-050Z-d60b75af-a58d-4790-b9d4-aaf4dbf86ccc, before the fixture was seeded: \"signedOut: both processes chose the same tasks\", actual [large-board-task-003, large-board-task-439], expected [large-board-task-041, large-board-task-108]."
     }
+  },
+  {
+    "baseCommit": "29562fc5d2771203c179539afce8e1e91435faaf",
+    "weakenedTestLines": [
+      "tests/persistence-recovery.test.js:-assert.doesNotMatch(toast,/could not be prepared safely/,'the board file is not refused as unsafe');",
+      "tests/persistence-recovery.test.js:-assert.equal(JSON.stringify(target.ctx.state),before,'the current board is unchanged');assert.equal((await store.readHead()).hash,head.hash);",
+      "tests/persistence-recovery.test.js:-assert.equal(await target.ctx.onAction('confirm-file-restore',{}),false,'it cannot be confirmed without an account');",
+      "tests/persistence-recovery.test.js:-assert.equal(previewed,true,'Restore previews the board file: '+toast);",
+      "tests/persistence-recovery.test.js:-assert.match(markup,/decision history belongs to a signed-in account\\. Sign in/,'the preview says to sign in first');",
+      "tests/persistence-recovery.test.js:-assert.ok((await store.listBackups()).some(row=>row.kind==='restore-file-source'&&Buffer.from(row.restoreFile?.bytesBase64||'','base64').toString('utf8')===file),'the exact file stays protected');",
+      "tests/persistence-recovery.test.js:-const before=JSON.stringify(target.ctx.state),store=target.ctx.window.ScannerDeviceStore,head=await store.readHead();",
+      "tests/persistence-recovery.test.js:-const previewed=await pasteIntoRestore2247(target,file),toast=target.shim.document.getElementById('toast').textContent;",
+      "tests/persistence-recovery.test.js:-const target=await loadBackupFileFixtureApp({indexedDBProvider:new IDBFactory(),deviceDbName:'signed-in-file-restore-2247-'+Date.now()});t.after(()=>target.dispose());",
+      "tests/persistence-recovery.test.js:-const {IDBFactory}=await import('fake-indexeddb'),{file}=await signedInLargeBoardFile2247();",
+      "tests/persistence-recovery.test.js:-target.ctx.addTask('Board with no account before restore',false);await prepareBackupFileFixtureSource(target);",
+      "tests/persistence-recovery.test.js:-test('RISK BACKUP FILE RESTORE: a signed-in large board file asks a board with no account to sign in first instead of failing, and changes nothing',async t=>{"
+    ],
+    "reason": "#2501: the owner asked on 2026-12-02 that Restore work without signing in (\"it should work without sign in\"). The removed #2247 test pinned the opposite: signed out, a signed-in board file on a board with no account was held with \"Sign in first\" and could not be confirmed. That hold is the behavior being removed, so its test goes and two signed-out restore tests replace it.",
+    "previousBehavior": "Signed out, Restore of a board file whose decisions belong to an account, onto a board with no account, previewed with \"This file’s decision history belongs to a signed-in account. Sign in …\", Restore stayed disabled, confirm returned false and the board, store head and exact file backup were unchanged.",
+    "intendedBehavior": "Signed out (the cloud is off, or ready with no user and no start failure), the same file previews without a hold and restores on this device only under the account its decisions belong to: this board answers are archived in a replacement receipt, the board is marked dirty, nothing is uploaded, and signing in to that account later pulls and reconciles without a reconcile error. A board that already belongs to an account keeps its account and revision. While sign-in state is unknown (session starting or an offline start failure) the account-bound hold is unchanged.",
+    "replacementTests": [
+      "RISK BACKUP FILE RESTORE: signed out, a signed-in large board file restores on a board with no account under the account its decisions belong to, archives this board answers and uploads nothing",
+      "RISK BACKUP FILE RESTORE: signed out, a board that belongs to an account restores a file on this device only, keeping its account and revision, and uploads nothing"
+    ],
+    "preservedCoverage": [
+      "The #2247 large signed-in file still previews instead of failing as unsafe: the replacement test pastes the same signedInLargeBoardFile2247 file and asserts the preview opens with no could-not-be-prepared toast.",
+      "The exact selected-file bytes and the current board stay protected in Settings backups before Restore applies: the existing restore-file-source backup tests are unchanged, and the replacement test confirms through the same backup path.",
+      "Account-bound files stay held while the cloud is unavailable or sign-in state is unknown: the existing test that account-bound files stay protected while cloud is unavailable is unchanged and passes.",
+      "Nothing is uploaded on a signed-out restore: both replacement tests assert the sync harness recorded no cloud call, and the first asserts that signing in later pulls first and raises no reconcile error."
+    ],
+    "redEvidence": {
+      "command": "node scripts/agent-tools/record-run.mjs --purpose preimplementation-red -- node --test --test-name-pattern=\"signed out, a signed-in large board file restores|signed out, a board that belongs to an account rest\" tests/persistence-recovery.test.js",
+      "failure": "Record 2026-12-03T03-03-04-150Z-46e1923f-bdbc-4f68-ac42-e0054f35618d (preimplementation-red, issue-2501): both replacement tests fail, \"signed out, the preview is not held\" and \"Restore previews the board: The signed-in account could not be verified. The current board stays open.\" Readability RED: record 2026-12-03T02-54-22-724Z-ce6c9d9b (\"no app record is printed by its internal name with its raw JSON\"); baseline sensitivity: record 2026-12-03T02-56-25-373Z-7fffd5ab fails on the old preview."
+    }
   }
 ]
