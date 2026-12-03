@@ -42661,6 +42661,45 @@ test('RISK historical board file recovery: conflicting saved ratings require an 
   assert.ok((await store.listBackups()).some(row=>row.kind==='restore-file-source'&&Buffer.from(row.restoreFile?.bytesBase64||'','base64').equals(Buffer.from(fileRaw))));
  });
 });
+// #2501 (owner: "it should work without sign in"): signed out, a file that
+// needs the ratings choice restores too. On a board with no account it is
+// restored on this device only, under the account its decisions belong to, as
+// any signed-out Restore of such a file; nothing is read from or sent to the
+// cloud. Before, the choice was held with "Sign in before restoring it".
+test('RISK historical board file recovery: signed out, a board with no account restores a file that needs a ratings choice on this device only, under the file account',{timeout:30000},async t=>{
+ const {File}=await import('node:buffer'),{IDBFactory}=await import('fake-indexeddb');
+ const account='e@example.com',sourceState=syncState({tasks:[syncTask('legacy-rating','Historical saved task')],syncAccount:account,syncRev:4,syncDirty:false});
+ const raw=JSON.stringify(sourceState),source=await loadBackupFileFixtureApp({indexedDBProvider:new IDBFactory(),deviceDbName:'historical-signed-out-source-'+Date.now(),seedStorage:{[SYNC_STORE_KEY]:raw,[LOCAL_HEAD_KEY]:raw}});
+ t.after(async()=>{await source.ctx.window.ScannerDeviceStore.close();});
+ source.ctx.onAction('cycle-theme',{});await prepareBackupFileFixtureSource(source);
+ const selected=JSON.parse(source.ctx.currentBoardExportPayload());selected.tasks[0].mu=26;
+ assert.equal(source.ctx.decisionEvidenceIssue(selected,account),'unrepresented-legacy-learning','fixture: the file needs a ratings choice');
+ const fileRaw=JSON.stringify(selected),file=new File([fileRaw],'historical-ratings.json',{type:'application/json'});
+ const initial=syncState({tasks:[syncTask('signed-out-own','Board with no account')]}),initialRaw=JSON.stringify(initial),h=makeSyncHarness({remote:initial,rev:4,delayMs:1});
+ const factory=()=>Object.assign(h.factory(),{user:null,status:'signed-out',errorStage:null,errorCode:null});
+ const app=await loadBackupFileFixtureApp({indexedDBProvider:new IDBFactory(),deviceDbName:'historical-signed-out-'+Date.now(),
+  seedStorage:{[SYNC_STORE_KEY]:initialRaw,[LOCAL_HEAD_KEY]:initialRaw},cloudSyncFactory:factory}),{ctx,shim}=app,store=ctx.window.ScannerDeviceStore;
+ t.after(async()=>{await store.close();});
+ await prepareBackupFileFixtureSource(app);ctx.openSettings();h.calls.length=0;
+ assert.equal(ctx.state.syncAccount??null,null,'fixture: the board has no account');
+ const input=makeFakeElement();input.id='restoreBackupFile';input.files=[];input.matches=()=>false;const get=shim.document.getElementById.bind(shim.document);
+ shim.document.getElementById=id=>id==='restoreBackupFile'?input:get(id);
+ await ctx.onAction('choose-backup-file',{});input.files=[file];shim.document.dispatchEvent({type:'change',target:input});
+ let deadline=Date.now()+5000;while(vm.runInContext('fileRestoreBusy',ctx)&&Date.now()<deadline)await flush();
+ assert.match(shim.document.getElementById('modalRoot').innerHTML,/id="fileRestoreLearningChoice"/,'the preview offers the ratings choice');
+ const control=shim.document.getElementById('fileRestoreLearningChoice');control.id='fileRestoreLearningChoice';control.value='saved';control.matches=()=>false;
+ shim.document.dispatchEvent({type:'change',target:control});deadline=Date.now()+5000;while(vm.runInContext('fileRestoreBusy',ctx)&&Date.now()<deadline)await flush();
+ const preview=shim.document.getElementById('modalRoot').innerHTML;
+ assert.doesNotMatch(preview,/Restore is on hold|Sign in before restoring/,'signed out, the choice is not held');
+ assert.match(preview,/restored on this device only, under <b>e@example\.com<\/b>/,'the preview says the board is restored here under the file account');
+ assert.doesNotMatch(preview.match(/<button\b[^>]*data-act="confirm-file-restore"[^>]*>/)?.[0]||'',/\sdisabled(?:\s|>|=)/,'Restore can be confirmed');
+ assert.equal(await ctx.onAction('confirm-file-restore',{}),true,'Restore applies it: '+shim.document.getElementById('toast').textContent);
+ assert.equal(ctx.state.tasks.find(task=>task.id==='legacy-rating')?.mu,26,'the chosen saved rating is restored');
+ assert.deepEqual({account:ctx.state.syncAccount,dirty:ctx.state.syncDirty},{account,dirty:true},'the board takes the file account and is marked unsent');
+ assert.equal(ctx.decisionEvidenceIssue(ctx.state,account),null,'the app accepts the restored decision history');
+ await prepareBackupFileFixtureSource(app);// the restored board is the saved board on this device
+ assert.deepEqual(h.calls,[],'nothing is read from or sent to the cloud');
+});
 
 test('RISK pasted recovery UI: Settings opens an editable protected preview and only applies after explicit restore',{timeout:20000},async t=>{
  const {IDBFactory}=await import('fake-indexeddb');
@@ -44054,15 +44093,19 @@ test('Changelog #2501: the December 2 notes say Restore works signed out and the
  assert.match(restore[0],/lists added tasks by title, names a task’s rating change/,'it names what the preview tests check');
  assert.match(restore[0],/such as deletion and restore records and scan progress/,'it names the app records the tests check');
  assert.match(restore[0],/Task titles, settings and fields the app doesn’t recognize still show their values before and after/,'it keeps the values that still show');
- // Signed-out Restore is its own bullet; it promises only what the two
- // signed-out #2501 restore tests check, and Help answers the same.
+ // Signed-out Restore is its own bullet; it promises only what the #2501
+ // signed-out restore, Undo, ratings-choice and unknown sign-in tests check,
+ // and Help answers the same.
  const signedOut=items.filter(item=>/Restore now works while you’re signed out/.test(item));
  assert.equal(signedOut.length,1,'one bullet is about Restore while signed out');
  assert.match(signedOut[0],/A file or pasted board restores on this device only, and nothing is uploaded while you’re signed out/,'it says nothing is uploaded');
- assert.match(signedOut[0],/the restored board keeps that account, and signing in to it later checks the board against the cloud/,'it says the board keeps the file account');
+ assert.match(signedOut[0],/including for a file that asks which ratings to use/,'it covers the ratings choice');
+ assert.match(signedOut[0],/A board that belongs to an account keeps it\. A board with no account takes the account the file’s decisions belong to, and Undo brings its own tasks back under that account\. Signing in to that account later checks the board against the cloud/,'it says which account the board has, and that Undo works');
+ assert.match(signedOut[0],/While the app is still connecting, or couldn’t connect when it opened, a board or file that belongs to an account still waits for the cloud\./,'its limit stays with it');
  const answer=html.match(/<dt>Can I restore a backup while signed out\?<\/dt><dd>([^<]*)<\/dd>/)?.[1]||'';
  assert.match(answer,/^Yes\. Signed out, a file or pasted board restores on this device only, and nothing is uploaded while you’re signed out\./,'Help says Restore works signed out');
- assert.match(answer,/If its decisions belong to an account, the restored board keeps that account/,'Help says the board keeps the file account');
+ assert.match(answer,/A board that belongs to an account keeps it\. A board with no account takes the account the file’s decisions belong to, as a board does after you sign out of it, and Undo brings its own tasks back under that account\./,'Help says which account the board has, and that Undo works');
+ assert.match(answer,/While the app is still connecting, or couldn’t connect when it opened, a board or file that belongs to an account waits for the cloud\.$/,'Help gives the limit');
  assert.ok(answer.split(/\s+/).length<=130,'the answer stays within the 130-word limit');
 });
 

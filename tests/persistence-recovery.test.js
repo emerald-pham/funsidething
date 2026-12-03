@@ -2452,9 +2452,9 @@ function signedOutCloud2501(remote){
  Object.assign(backend,{user:null,status:'signed-out',errorStage:null,errorCode:null});
  return {h,backend};
 }
-async function signedOutGuestBoard2501(t,backend,name){
+async function signedOutGuestBoard2501(t,backend,name,over={}){
  const {IDBFactory}=await import('fake-indexeddb'),at=Date.now();
- const seed=syncState({tasks:[syncTask('guest-base-2501','Guest benchmark'),syncTask('guest-candidate-2501','Guest candidate')],chain:['guest-base-2501'],candidateId:'guest-candidate-2501',passStartedAt:at-1000,passId:'guest-pass-2501'});
+ const seed=syncState({tasks:[syncTask('guest-base-2501','Guest benchmark'),syncTask('guest-candidate-2501','Guest candidate')],chain:['guest-base-2501'],candidateId:'guest-candidate-2501',passStartedAt:at-1000,passId:'guest-pass-2501',...over});
  const target=await loadBackupFileFixtureApp({seedStorage:{[SYNC_STORE_KEY]:JSON.stringify(seed)},indexedDBProvider:new IDBFactory(),deviceDbName:name+'-'+Date.now(),cloudSyncFactory:()=>backend});
  t.after(()=>target.dispose());
  target.ctx.onAction('yes',{dataset:{candidate:'guest-candidate-2501',benchmark:'guest-base-2501'}});
@@ -2494,16 +2494,38 @@ test('RISK BACKUP FILE RESTORE: signed out, a signed-in large board file restore
  assert.equal(target.ctx.state.syncAccount,ACCOUNT,'the board stays with that account');
  assert.deepEqual(target.ctx.state.tasks.map(task=>task.id),exported.tasks.map(task=>task.id),'its tasks are all there after the sign-in');
 });
+// #2501 specialist review N1: an old board with no account can carry a
+// revision from before boards named their account. Taking the file's account
+// signed out, it has read nothing of that account's cloud, so its revision
+// and cloud base are dropped, as a sign-in drops them on an account change.
+// Otherwise a revision equal to the account's cloud revision would upload
+// over that revision at sign-in; the cloud's own change is kept instead.
+test('RISK BACKUP FILE RESTORE: signed out, an old board with no account and a saved revision restores under the file account from revision 0, so signing in keeps the cloud change instead of overwriting it',async t=>{
+ const {ACCOUNT,file,exported}=await signedInLargeBoardFile2247();
+ const remote=JSON.parse(JSON.stringify(exported)),edited=remote.tasks[0].id;remote.tasks[0].title='Edited in the cloud';
+ const {h,backend}=signedOutCloud2501(remote);
+ const {target}=await signedOutGuestBoard2501(t,backend,'signed-out-legacy-rev-2501',{syncRev:4});
+ assert.equal(target.ctx.state.syncRev,4,'fixture: the board with no account carries a saved revision equal to the cloud one');
+ assert.equal(await pasteIntoRestore2247(target,file),true,'Restore previews the board file: '+target.shim.document.getElementById('toast').textContent);
+ assert.equal(await target.ctx.onAction('confirm-file-restore',{}),true,'Restore applies it: '+target.shim.document.getElementById('toast').textContent);
+ assert.deepEqual({account:target.ctx.state.syncAccount,rev:target.ctx.state.syncRev,base:target.ctx.state.decisionBase??null},{account:ACCOUNT,rev:0,base:null},'the board takes the file account from revision 0, with no cloud base');
+ assert.deepEqual(h.calls,[],'nothing is read from or sent to the cloud while signed out');
+ backend.user=ACCOUNT;backend.status='ok';await target.ctx.cloudPull();await syncSettle(15);
+ assert.equal(h.calls[0],'pull','the sign-in reads the cloud first');
+ assert.equal(target.ctx.state.tasks.find(task=>task.id===edited)?.title,'Edited in the cloud','the cloud change is kept on this device');
+ assert.equal(h.remoteState().tasks.find(task=>task.id===edited)?.title,'Edited in the cloud','the cloud change is not overwritten');
+ assert.ok((await target.ctx.window.ScannerDeviceStore.listBackups()).some(row=>row.kind==='before-file-restore'),'the board before the restore stays in Settings backups');
+});
 // #2501: a board that belongs to an account restores signed out too, on this
 // device only: it keeps its account and the revision it last read, is marked
-// unsent, and nothing is read from or sent to the cloud. A session still
-// starting keeps the cloud hold (the "account-bound files stay protected
-// while cloud is unavailable" test).
+// unsent, and nothing is read from or sent to the cloud. While sign-in state
+// is unknown it keeps the cloud hold (the "while sign-in state is unknown"
+// test below).
 test('RISK BACKUP FILE RESTORE: signed out, a board that belongs to an account restores a file on this device only, keeping its account and revision, and uploads nothing',async t=>{
  const {IDBFactory}=await import('fake-indexeddb'),ACCOUNT='owner@example.test';
  const board=syncState({tasks:[syncTask('bound-signed-out-2501','Board before restore')],syncAccount:ACCOUNT,syncRev:6,syncDirty:false});
  const {h,backend}=signedOutCloud2501(board);
- const target=await loadBackupFileFixtureApp({seedStorage:{[SYNC_STORE_KEY]:JSON.stringify(board),[LOCAL_HEAD_KEY]:JSON.stringify(board)},indexedDBProvider:new IDBFactory(),deviceDbName:'bound-signed-out-restore-2501-'+Date.now(),cloudSyncFactory:()=>backend});
+ const target=await loadBackupFileFixtureApp({seedStorage:{[SYNC_STORE_KEY]:JSON.stringify(board),[LOCAL_HEAD_KEY]:JSON.stringify(board)},indexedDBProvider:new IDBFactory(),deviceDbName:'bound-signed-out-restore-2501-'+Date.now(),deviceOpenTimeoutMs:30000,cloudSyncFactory:()=>backend});
  t.after(()=>target.dispose());await prepareBackupFileFixtureSource(target);
  assert.equal(target.ctx.state.syncAccount,ACCOUNT,'fixture: the board belongs to an account');
  const incoming=JSON.parse(target.ctx.currentBoardExportPayload());incoming.tasks[0].title='Restored while signed out';
@@ -2515,6 +2537,77 @@ test('RISK BACKUP FILE RESTORE: signed out, a board that belongs to an account r
  assert.equal(target.ctx.state.tasks[0].title,'Restored while signed out','the board is restored');
  assert.deepEqual({account:target.ctx.state.syncAccount,rev:target.ctx.state.syncRev,dirty:target.ctx.state.syncDirty},{account:ACCOUNT,rev:6,dirty:true},'it keeps its account and revision and is marked unsent');
  assert.deepEqual(h.calls,[],'nothing is read from or sent to the cloud');
+});
+// #2501 review B1: Undo of that signed-out restore did nothing and emptied
+// the Undo history, because the board's owner had changed from no account to
+// the file's. Undo brings back the board's own tasks and answers under the
+// account it now has, as Undo does after a first sign-in, and archives the
+// restored file's decisions; nothing goes to the cloud.
+test('RISK BACKUP FILE RESTORE: signed out, Undo after a file restore gives a board with no account its own tasks and answers back, under the file account, and uploads nothing',async t=>{
+ const {ACCOUNT,file,exported}=await signedInLargeBoardFile2247(),{h,backend}=signedOutCloud2501(exported);
+ const {target,answers}=await signedOutGuestBoard2501(t,backend,'signed-out-file-restore-undo-2501');
+ const ownTasks=target.ctx.state.tasks.map(task=>task.id);
+ assert.equal(await pasteIntoRestore2247(target,file),true,'Restore previews the board file: '+target.shim.document.getElementById('toast').textContent);
+ assert.equal(await target.ctx.onAction('confirm-file-restore',{}),true,'Restore applies it: '+target.shim.document.getElementById('toast').textContent);
+ assert.equal(target.ctx.state.syncAccount,ACCOUNT,'fixture: the restored board takes the file account');
+ assert.equal(await target.ctx.onAction('undo',{}),true,'Undo undoes the restore: '+target.shim.document.getElementById('toast').textContent);
+ const state=target.ctx.state;
+ assert.deepEqual(state.tasks.map(task=>task.id),ownTasks,'the board own tasks are back');
+ assert.equal(state.syncAccount,ACCOUNT,'the board keeps the account it took');
+ assert.deepEqual(answers.map(event=>event.id).filter(id=>!(state.decisionEvents||[]).some(event=>event.id===id)),[],'the board own answers are back');
+ const archived=(state.decisionBaseline.replacement||[]).flatMap(receipt=>receipt.facts.map(fact=>fact.id));
+ assert.deepEqual(exported.decisionEvents.map(event=>event.id).filter(id=>!archived.includes(id)),[],'the restored file decisions are archived with the Undo');
+ assert.equal(vm.runInContext('decisionEvidenceIssue(state,state.syncAccount)',target.ctx),null,'the app accepts the decision history after Undo');
+ assert.equal(vm.runInContext('decisionProjectionIssue(state)',target.ctx),null,'and can project it');
+ assert.equal(state.syncDirty,true,'it is still unsent, for the next sign-in');
+ await prepareBackupFileFixtureSource(target);// the board after Undo is the saved board on this device
+ assert.deepEqual(h.calls,[],'nothing is read from or sent to the cloud');
+});
+// #2501 review B2: the holds that stay. While the app can't tell whether an
+// account is signed in (its cloud session is still starting, or its start
+// failed offline), an account-bound file still waits on a board with no
+// account, and a board that belongs to an account still waits for the cloud
+// instead of restoring on this device only. Neither is changed or uploaded.
+test('RISK BACKUP FILE RESTORE: while sign-in state is unknown, an account-bound file waits on a board with no account and a board that belongs to an account waits for the cloud, and nothing changes',async t=>{
+ const {IDBFactory}=await import('fake-indexeddb'),{ACCOUNT,file,exported}=await signedInLargeBoardFile2247();
+ const unknown={'session starting':{ready:false,user:null,status:'starting',errorStage:null},'offline start failure':{ready:true,user:null,status:'error',errorStage:'init',errorCode:'unavailable'}};
+ for(const [name,cloud] of Object.entries(unknown)){
+  await t.test(name+', board with no account',async t=>{
+   const {h,backend}=signedOutCloud2501(exported);
+   const {target}=await signedOutGuestBoard2501(t,backend,'unknown-signin-guest-2501-'+name.replace(/\W+/g,'-'));
+   Object.assign(backend,cloud);
+   const before=JSON.stringify(target.ctx.state),head=await target.ctx.window.ScannerDeviceStore.readHead();
+   assert.equal(vm.runInContext('fileRestoreSignedOut()',target.ctx),false,'the app does not treat this as signed out');
+   assert.equal(await pasteIntoRestore2247(target,file),true,'Restore previews the board file: '+target.shim.document.getElementById('toast').textContent);
+   const markup=target.shim.document.getElementById('modalRoot').innerHTML;
+   assert.match(markup,/Restore is on hold/,'the preview is held');
+   assert.match(markup,/decision history belongs to a signed-in account\. Sign in/,'it says to sign in first');
+   assert.doesNotMatch(markup,/restored on this device only/,'it does not offer to restore on this device only');
+   assert.equal(await target.ctx.onAction('confirm-file-restore',{}),false,'it cannot be confirmed');
+   assert.equal(JSON.stringify(target.ctx.state),before,'the board is unchanged');
+   assert.equal((await target.ctx.window.ScannerDeviceStore.readHead()).hash,head.hash,'the saved board is unchanged');
+   assert.ok(!h.calls.includes('push'),'nothing is sent to the cloud');
+  });
+  await t.test(name+', board that belongs to an account',async t=>{
+   const board=syncState({tasks:[syncTask('unknown-signin-bound-2501','Board before restore')],syncAccount:ACCOUNT,syncRev:6,syncDirty:false});
+   const {h,backend}=signedOutCloud2501(board);
+   backend.recoveryIdentity=()=>backend.user===ACCOUNT?'fixture-identity:'+ACCOUNT:null;
+   backend.recoveryEvidence=async()=>({identity:backend.recoveryIdentity(),epoch:1,pending:false});
+   const target=await loadBackupFileFixtureApp({seedStorage:{[SYNC_STORE_KEY]:JSON.stringify(board),[LOCAL_HEAD_KEY]:JSON.stringify(board)},indexedDBProvider:new IDBFactory(),deviceDbName:'unknown-signin-bound-2501-'+name.replace(/\W+/g,'-')+'-'+Date.now(),deviceOpenTimeoutMs:30000,cloudSyncFactory:()=>backend});
+   t.after(()=>target.dispose());await prepareBackupFileFixtureSource(target);
+   Object.assign(backend,cloud);
+   const incoming=JSON.parse(target.ctx.currentBoardExportPayload());incoming.tasks[0].title='Not restored while sign-in is unknown';
+   const before=JSON.stringify(target.ctx.state);
+   assert.equal(await pasteIntoRestore2247(target,JSON.stringify(incoming)),true,'Restore previews the board: '+target.shim.document.getElementById('toast').textContent);
+   const markup=target.shim.document.getElementById('modalRoot').innerHTML;
+   assert.match(markup,/Restore is on hold/,'the preview is held');
+   assert.match(markup,/cloud session is not ready/,'it waits for the cloud');
+   assert.doesNotMatch(markup,/restored on this device only/,'it does not offer to restore on this device only');
+   assert.equal(await target.ctx.onAction('confirm-file-restore',{}),false,'it cannot be confirmed');
+   assert.equal(JSON.stringify(target.ctx.state),before,'the board is unchanged');
+   assert.ok(!h.calls.includes('push'),'nothing is sent to the cloud');
+  });
+ }
 });
 test('RISK BACKUP FILE RESTORE: signed in to its account, a large board file restores with its tasks, decisions, History order, deletion and clear records and decision baseline',async t=>{
  const {IDBFactory}=await import('fake-indexeddb'),{ACCOUNT,file,exported}=await signedInLargeBoardFile2247();
