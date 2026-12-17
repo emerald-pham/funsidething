@@ -22945,7 +22945,7 @@ test('RISK first sign-in with a no-account board: a cloud board whose history is
 // could take the board. The join is now decided on a copy and checked first:
 // here it is not made, and the board stays exactly as it was, held by the
 // released "decision-account-mismatch", as before #2504.
-test('RISK first sign-in with a no-account board: answers here on tasks the account’s cloud already rates change nothing on the board and keep the released hold',async t=>{
+test('RISK first sign-in with a no-account board: answers here on tasks the account’s cloud already rates change nothing on the board, keep the released hold and still sync into another account’s empty cloud',async t=>{
  const ACCOUNT='e@example.com',h=makeSyncHarness({remote:null,rev:0,delayMs:1}),apps=[];
  t.after(async()=>{for(const app of apps){app.shim.window.CloudSync&&(app.shim.window.CloudSync.user=null);vm.runInContext('clearCloudRetry();clearTimeout(cloudTimer);clearTimeout(saveTimer)',app.ctx);await app.dispose?.();}});
  const control=app=>({dataset:{candidate:app.ctx.state.candidateId,benchmark:app.ctx.state.chain.at(-1)}});
@@ -22993,6 +22993,20 @@ test('RISK first sign-in with a no-account board: answers here on tasks the acco
  }
  assert.equal((await b.ctx.window.ScannerDeviceStore.listBackups()).filter(row=>row.kind==='before-decision-inheritance').length,kindsBefore,'no join was prepared: nothing was saved for one');
  assert.equal(vm.runInContext('decisionEvidenceIssue(state,null)',b.ctx),null,'the board can still be taken into an empty account');
+ // Independent review of B2: as on the release base, an ordinary later save
+ // and then this board's first sign-in to another account, whose cloud is
+ // empty, sync: the held join left nothing on the board to stop it.
+ b.ctx.addTask('A later task here',false);assert.equal(await b.ctx.persist(),true,'an ordinary later save');
+ backend.user=null;backend.status='signed-out';
+ const empty=makeSyncHarness({remote:null,rev:0,delayMs:1}),other=b.shim.window.CloudSync=empty.factory();other.user='b@example.com';
+ b.shim.window.dispatchEvent({type:'cloudsync'});
+ await b.ctx.cloudPull();b.ctx.cloudPushNow();await syncSettle(60);
+ assert.equal(other.errorCode||null,null,'the first sign-in to an account with an empty cloud is not held: '+other.errorCode);
+ await settleSavedViewPublication(b,empty,'the board reaches the other account\'s empty cloud');
+ assert.equal(b.ctx.state.syncAccount,'b@example.com','the board takes the other account');
+ const sent=new Set(empty.remoteState().decisionEvents.map(row=>row.id));
+ for(const row of answered)assert.ok(sent.has(row.id),'answer '+row.id+' reaches the other account\'s cloud');
+ assert.equal(h.doc.payload,cloudBefore,'the first account\'s cloud is still unchanged');
 });
 
 // #2504: Help says what a first sign-in does with a board that has no account
