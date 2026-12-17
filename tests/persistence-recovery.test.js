@@ -2750,6 +2750,80 @@ test('RISK BACKUP FILE RESTORE: signed out, a task deleted on a board with no ac
  assert.equal(target.ctx.state.tasks.some(task=>task.id==='d-1-2506'),false,'the deleted task stays deleted on this board');
  assert.equal(h.remoteState().tasks.some(task=>task.id==='d-1-2506'),false,'and the first sign-in deletes it from the account cloud');
 });
+// #2506 specialist review B1: Undo of a restore on a board with no account took
+// the restored tasks away without deletion records, but its own device save
+// then put them back as tasks missing from the saved board ("A missing task
+// was kept in the saved board."), and the first sign-in uploaded them. The
+// earlier test signs in before that save runs. Here the Undo's own save
+// finishes, another open tab that still holds the restored board saves an
+// edit, and the app is opened again before the first sign-in, in browser
+// storage and on the device store.
+test('RISK BACKUP FILE RESTORE: signed out, Undo of a restore on a board with no account stays undone through its own save, another tab’s save, a reload and the first sign-in, which keeps a task the account cloud holds',async t=>{
+ const {IDBFactory}=await import('fake-indexeddb'),ACCOUNT='owner@example.test';
+ for(const mode of ['browser storage','device store'])await t.test(mode,async t=>{
+  const device=mode==='device store',storage=sharedScannerStorage(),indexedDB=device?new IDBFactory():null;
+  const deviceDbName='guest-undo-saved-2506-b1-'+Date.now()+'-'+Math.random();
+  const remote=syncState({tasks:[{...syncTask('c-1-2506b1','Added on another device'),createdAt:3}]});
+  const h=makeSyncHarness({remote,rev:4,delayMs:1});
+  const signedOut=()=>Object.assign(h.factory(),{user:null,status:'signed-out',errorStage:null,errorCode:null});
+  const open=async(loader,backend)=>{
+   const app=await loader({sharedStorage:storage,...(device?{indexedDBProvider:indexedDB,deviceDbName,deviceOpenTimeoutMs:30000}:{}),cloudSyncFactory:()=>backend});
+   let closed=null;app.close=()=>closed??=(async()=>{try{app.ctx.window.CloudSync.user=null;app.ctx.suspendCloudSync();}catch{}await app.dispose();})();
+   t.after(()=>app.close());
+   assert.equal(vm.runInContext('deviceStorageAuthority',app.ctx),device,'fixture: the board is kept in '+mode);
+   return app;
+  };
+  const ids=app=>app.ctx.state.tasks.map(task=>task.id).sort();
+  const savedBoard=async app=>JSON.parse(await vm.runInContext('deviceStorageAuthority?deviceStore.readHead().then(head=>head?.payload):Promise.resolve(localStorage.getItem(STORE_KEY))',app.ctx));
+  const saved=async app=>(await savedBoard(app)).tasks.map(task=>task.id).sort();
+  storage.setItem(SYNC_STORE_KEY,JSON.stringify(syncState({tasks:[syncTask('g-1-2506b1','Board task')]})));
+  const target=await open(loadBackupFileFixtureApp,signedOut());
+  assert.equal(await target.ctx.persist(),true,'fixture: the board is saved');await syncSettled(target.ctx);
+  assert.equal(target.ctx.state.syncAccount??null,null,'fixture: the board has no account');
+  const incoming=JSON.parse(target.ctx.currentBoardExportPayload());
+  incoming.tasks.push({...syncTask('f-1-2506b1','Only in the file'),createdAt:2},{...syncTask('c-1-2506b1','Added on another device'),createdAt:3});
+  assert.equal(await pasteIntoRestore2247(target,JSON.stringify(incoming)),true,'Restore previews the board: '+target.shim.document.getElementById('toast').textContent);
+  assert.equal(await target.ctx.onAction('confirm-file-restore',{}),true,'Restore applies it: '+target.shim.document.getElementById('toast').textContent);
+  await syncSettled(target.ctx);
+  assert.deepEqual(await saved(target),['c-1-2506b1','f-1-2506b1','g-1-2506b1'],'fixture: the restored board is saved');
+  // Another tab opens on the restored board and keeps it open.
+  const tab=await open(loadApp,signedOut());await syncSettled(tab.ctx);
+  assert.deepEqual(ids(tab),['c-1-2506b1','f-1-2506b1','g-1-2506b1'],'fixture: the other tab holds the restored board');
+  assert.equal(await target.ctx.onAction('undo',{}),true,'Undo undoes the restore: '+target.shim.document.getElementById('toast').textContent);
+  assert.deepEqual(ids(target),['g-1-2506b1'],'Undo puts back the board from before');
+  await syncSettled(target.ctx);
+  assert.deepEqual(ids(target),['g-1-2506b1'],'the Undo stays on this board after its own save: '+target.shim.document.getElementById('toast').textContent);
+  assert.deepEqual(await saved(target),['g-1-2506b1'],'and that save holds the Undo');
+  // The other tab, which never saw the Undo, saves an edit. In browser storage
+  // that save finds the tab out of date, combines its tasks with the newer
+  // copy and saves the combined board (refreshBrowserCopy); on the device
+  // store it merges onto the newer saved board.
+  tab.ctx.addTask('Edit in the other tab');await tab.ctx.persist();await syncSettled(tab.ctx);
+  const edit=tab.ctx.state.tasks.find(task=>task.title==='Edit in the other tab')?.id;
+  assert.ok(edit,'the other tab keeps its edit');
+  assert.deepEqual(ids(tab).filter(id=>id!==edit),['g-1-2506b1'],'the other tab save keeps the Undo');
+  assert.deepEqual((await saved(tab)).filter(id=>id!==edit),['g-1-2506b1'],'and so does the board it saved');
+  await tab.close();await target.close();
+  // The app opens again and signs in for the first time.
+  const backend=signedOut(),reopened=await open(loadApp,backend);await syncSettled(reopened.ctx);
+  assert.deepEqual(ids(reopened),[edit,'g-1-2506b1'].sort(),'the reopened board holds the Undo and the other tab edit');
+  assert.deepEqual(h.calls,[],'fixture: nothing is read from or sent to the cloud while signed out');
+  backend.user=ACCOUNT;backend.status='ok';await reopened.ctx.cloudPull();await syncSettle(30);
+  assert.equal(h.calls[0],'pull','the sign-in reads the cloud first');
+  assert.equal(reopened.ctx.state.syncAccount,ACCOUNT,'fixture: the board takes the account');
+  await reopened.ctx.cloudPushNow();await settleSavedViewPublication(reopened,h,'the first sign-in');
+  const expected=['c-1-2506b1',edit,'g-1-2506b1'].sort(),cloud=h.remoteState();
+  assert.deepEqual(ids(reopened),expected,'this board keeps the account cloud task and not the task only the file had');
+  assert.deepEqual(cloud.tasks.map(task=>task.id).sort(),expected,'so does the account cloud');
+  assert.equal(cloud.deletedTaskIds?.['c-1-2506b1'],undefined,'the cloud holds no deletion of the account cloud task');
+  assert.equal(cloud.deletedTaskIds?.['f-1-2506b1'],undefined,'and holds no deletion of the task only the file had');
+  // The removal was this device's own while the board had no account; the
+  // board saved under the account no longer lists it.
+  const signedIn=await savedBoard(reopened);
+  assert.equal(signedIn.syncAccount,ACCOUNT,'fixture: the saved board has the account');
+  assert.equal(Object.hasOwn(signedIn,'deviceRemovedTaskIds'),false,'the saved board under the account no longer lists the removal on this device');
+ });
+});
 test('RISK BACKUP FILE RESTORE: signed in to its account, a large board file restores with its tasks, decisions, History order, deletion and clear records and decision baseline',async t=>{
  const {IDBFactory}=await import('fake-indexeddb'),{ACCOUNT,file,exported}=await signedInLargeBoardFile2247();
  const at=Date.now(),initial=syncState({contexts:[{id:'home',name:'Home',active:true}],tasks:[{...syncTask('signed-in-target-2247','Signed-in board before restore'),ctx:['home']}],listOpen:true,seenQuickStart:true,syncAccount:ACCOUNT,syncRev:4,syncDirty:false});
