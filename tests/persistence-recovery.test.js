@@ -28,6 +28,7 @@ import { openApp } from "./shared.js"; // #2378 app driver
 import { driveApp } from "./shared.js"; // #2458: the same driver for an app opened with loadApp
 import { syncSettled, outsideWork, settledTogether } from "./shared.js"; // #2378 app driver
 import { answersCaughtUp } from "./shared.js"; // #2407: History and ranks catch up after an answer shows
+import { decisionRecoveryApp146 } from "./shared.js"; // #2504: a board answered under another account
 import { rewriteGenerationFixture } from "./shared.js";
 import { createDeviceBudgetClock, expireDeviceBudget } from "./shared.js";
 import { pendingAutomaticDefault2194, declineButton2194, faithfulModalQuery2194 } from "./shared.js";
@@ -22809,4 +22810,141 @@ test('RISK 2 AM reset (#2397): a Can’t the 2 AM reset clears before its own ti
  await settleSavedViewPublication(reopened,h,'reopened board after the 2 AM reset');
  assert.equal(reopened.ctx.window.CloudSync.errorCode,undefined,'the reopened board syncs without a hold');
  assert.equal(h.remoteState().considered[taskId],undefined,'the cloud still has the Can’t cleared');
+});
+
+// #2504: a board with no account whose scanner answers are its own signed in
+// to an account whose cloud already holds a board with answers of its own.
+// Only an empty cloud witnessed those answers into the account, so every pull
+// named them another account's ("decision-account-mismatch") and the board
+// never synced. They join the account's history, witnessed as on a first
+// sign-in to an empty account, and both boards' tasks and answers are kept.
+test('RISK first sign-in with a no-account board: answers made here join an account whose cloud already holds a board, and sync reaches ok',async t=>{
+ const at=Date.parse('2026-12-17T15:00:00Z'),h=makeSyncHarness({remote:null,rev:0,delayMs:1}),apps=[];
+ t.after(()=>{for(const app of apps){app.shim.window.CloudSync&&(app.shim.window.CloudSync.user=null);vm.runInContext('clearCloudRetry();clearTimeout(cloudTimer);clearTimeout(saveTimer)',app.ctx);}});
+ const control=app=>({dataset:{candidate:app.ctx.state.candidateId,benchmark:app.ctx.state.chain.at(-1)}});
+ const answer=(app,kind)=>{const c=control(app);assert.ok(c.dataset.candidate,'a candidate is offered');app.ctx.onAction(kind,c);return c.dataset.candidate;};
+ const scannerAnswers=app=>(app.ctx.state.decisionEvents||[]).filter(row=>row.kind!=='current-choice').map(row=>row.id);
+ // The account's own board, answered and published from another device.
+ const other=await loadAppAtTime(at,{seed:2504,cloudSyncFactory:h.factory});apps.push(other);
+ await other.ctx.cloudPull();other.ctx.onAction('ok-quickstart',{});for(let i=0;i<12;i++)other.ctx.addTask('Cloud task '+i,false);
+ other.ctx.onAction('start-scan',{dataset:{mode:'descending'}});answer(other,'no');answer(other,'yes');
+ other.ctx.cloudPushNow();await settleSavedViewPublication(other,h,'the account board reaches the cloud');
+ const cloudAnswers=scannerAnswers(other);assert.ok(cloudAnswers.length>=2,'the cloud board holds answers of its own');
+ assert.ok(h.remoteState().decisionEvents.every(row=>row.account==='e@example.com'||row.kind==='current-choice'),'the cloud answers are the account\'s');
+ // This device: no account, its own tasks and real scanner answers.
+ setFakeTime(other.ctx,at+60000);
+ const here=await loadAppAtTime(at+60000,{seed:2505});apps.push(here);
+ here.ctx.onAction('ok-quickstart',{});for(let i=0;i<12;i++)here.ctx.addTask('Device task '+i,false);
+ here.ctx.onAction('start-scan',{dataset:{mode:'descending'}});const yesHere=answer(here,'yes');answer(here,'no');
+ const hereAnswers=scannerAnswers(here);assert.ok(hereAnswers.length>=2,'answers made here before sign-in');
+ assert.equal(here.ctx.state.syncAccount??null,null,'the board here has no account');
+ assert.ok(here.ctx.state.decisionEvents.some(row=>row.account===null),'the answers here belong to no account');
+ const learned=new Map(here.ctx.state.tasks.map(task=>[task.id,[task.mu,task.sigma]]));
+ assert.ok(learned.get(yesHere)[1]<vm.runInContext('PRIOR_SIGMA',here.ctx),'the Yes made here taught the ranking');
+ await here.ctx.persist();
+ // The real sign-in: the account's backend arrives and announces itself.
+ const CS=here.shim.window.CloudSync=h.factory();here.shim.window.dispatchEvent({type:'cloudsync'});
+ await here.ctx.cloudPull();here.ctx.cloudPushNow();await syncSettle(60);
+ assert.equal(CS.errorCode||null,null,'sync is not held: '+CS.errorCode);
+ await settleSavedViewPublication(here,h,'the board here reaches the account\'s cloud');
+ assert.equal(here.ctx.state.syncAccount,'e@example.com');
+ const titles=here.ctx.state.tasks.map(task=>task.title);
+ for(let i=0;i<12;i++){assert.ok(titles.includes('Cloud task '+i),'the cloud task '+i+' is on the board');assert.ok(titles.includes('Device task '+i),'the device task '+i+' is on the board');}
+ const kept=new Set(scannerAnswers(here)),remote=new Set(h.remoteState().decisionEvents.map(row=>row.id));
+ for(const id of [...hereAnswers,...cloudAnswers]){assert.ok(kept.has(id),'answer '+id+' is kept on the board');assert.ok(remote.has(id),'answer '+id+' reaches the account\'s cloud');}
+ assert.ok(here.ctx.state.decisionBaseline.inheritance.some(row=>row.sourceAccount===null&&row.targetAccount==='e@example.com'&&hereAnswers.every(id=>row.facts.some(fact=>fact.id===id))),'the answers made here are witnessed into the account');
+ // The cloud copy wins the current pass (its chain and offer); what the
+ // answers here taught the ranking is kept on this board's own tasks.
+ assert.equal(JSON.stringify([here.ctx.state.passId,here.ctx.state.chain]),JSON.stringify([other.ctx.state.passId,other.ctx.state.chain]),'the account\'s cloud copy keeps its current scan');
+ for(const [id,rating] of learned)assert.deepEqual([here.ctx.state.tasks.find(task=>task.id===id).mu,here.ctx.state.tasks.find(task=>task.id===id).sigma],rating,'the ranking the answers here taught is kept for '+id);
+ // The account's other device then syncs the joined board without a hold.
+ await other.ctx.cloudPull();other.ctx.cloudPushNow();await settleSavedViewPublication(other,h,'the other device takes the joined board');
+ assert.equal(other.ctx.window.CloudSync.errorCode||null,null,'the other device is not held');
+ for(const id of hereAnswers)assert.ok(scannerAnswers(other).includes(id),'the other device has answer '+id);
+});
+
+// #2504: the same first sign-in when the account's cloud board holds tasks but
+// no answers yet (no decision baseline to join): the answers made here become
+// the account's first history, and the cloud's tasks are kept.
+test('RISK first sign-in with a no-account board: answers made here sync into an account whose cloud board has tasks but no answers',async t=>{
+ const at=Date.parse('2026-12-17T16:00:00Z'),apps=[];
+ const cloud=syncState({tasks:Array.from({length:6},(_,i)=>syncTask('cloud-'+i,'Cloud task '+i)),syncAccount:'e@example.com',syncRev:3,syncDirty:false,updatedAt:at-HOUR});
+ delete cloud.syncAccount;delete cloud.syncRev;delete cloud.syncDirty;
+ const h=makeSyncHarness({remote:cloud,rev:3,delayMs:1});
+ t.after(()=>{for(const app of apps){app.shim.window.CloudSync&&(app.shim.window.CloudSync.user=null);vm.runInContext('clearCloudRetry();clearTimeout(cloudTimer);clearTimeout(saveTimer)',app.ctx);}});
+ assert.equal(h.remoteState().decisionBaseline,undefined,'the cloud board has no answers');
+ const here=await loadAppAtTime(at,{seed:2506});apps.push(here);
+ here.ctx.onAction('ok-quickstart',{});for(let i=0;i<12;i++)here.ctx.addTask('Device task '+i,false);
+ here.ctx.onAction('start-scan',{dataset:{mode:'descending'}});
+ const control=()=>({dataset:{candidate:here.ctx.state.candidateId,benchmark:here.ctx.state.chain.at(-1)}});
+ here.ctx.onAction('yes',control());here.ctx.onAction('no',control());
+ const hereAnswers=here.ctx.state.decisionEvents.filter(row=>row.kind!=='current-choice').map(row=>row.id);assert.ok(hereAnswers.length>=2);
+ assert.equal(here.ctx.state.syncAccount??null,null);await here.ctx.persist();
+ const CS=here.shim.window.CloudSync=h.factory();here.shim.window.dispatchEvent({type:'cloudsync'});
+ await here.ctx.cloudPull();here.ctx.cloudPushNow();await syncSettle(60);
+ assert.equal(CS.errorCode||null,null,'sync is not held: '+CS.errorCode);
+ await settleSavedViewPublication(here,h,'the board here reaches the account\'s cloud');
+ const titles=here.ctx.state.tasks.map(task=>task.title);
+ for(let i=0;i<6;i++)assert.ok(titles.includes('Cloud task '+i),'the cloud task '+i+' is on the board');
+ for(let i=0;i<12;i++)assert.ok(titles.includes('Device task '+i),'the device task '+i+' is on the board');
+ const remote=new Set(h.remoteState().decisionEvents.map(row=>row.id));
+ for(const id of hereAnswers)assert.ok(remote.has(id),'answer '+id+' reaches the account\'s cloud');
+ assert.ok(here.ctx.state.decisionBaseline.inheritance.some(row=>row.sourceAccount===null&&hereAnswers.every(id=>row.facts.some(fact=>fact.id===id))),'the answers made here are witnessed into the account');
+});
+
+// #2504 safeguard: only answers that belong to no account join at a first
+// sign-in. A board here with no account that still holds another account's
+// answers is not that board's own history: it stays held, by name, with the
+// cloud and the board here unchanged, rather than being given to this account.
+test('RISK first sign-in with a no-account board: another account\'s answers on it are never given to the account signed in to',async t=>{
+ const source=await decisionRecoveryApp146('other@example.com');t.after(()=>{source.ctx.window.CloudSync.user=null;vm.runInContext('clearCloudRetry();clearTimeout(cloudTimer)',source.ctx);});
+ const board=JSON.parse(JSON.stringify(source.ctx.state));delete board.syncAccount;delete board.syncIdentity;delete board.syncRev;delete board.decisionBase;delete board.syncRecords;
+ assert.equal(board.decisionBaseline.account,'other@example.com');assert.ok(board.decisionEvents.every(row=>row.account==='other@example.com'));
+ const raw=JSON.stringify(board),cloud=syncState({tasks:[syncTask('cloud-0','Cloud task 0')],updatedAt:Date.now()-HOUR}),h=makeSyncHarness({remote:cloud,rev:2,delayMs:1});
+ const app=await loadApp({seedStorage:{[SYNC_STORE_KEY]:raw,[LOCAL_HEAD_KEY]:raw}});
+ t.after(()=>{app.shim.window.CloudSync&&(app.shim.window.CloudSync.user=null);vm.runInContext('clearCloudRetry();clearTimeout(cloudTimer);clearTimeout(saveTimer)',app.ctx);});
+ assert.equal(app.ctx.state.syncAccount??null,null,'the board here has no account');
+ const events=JSON.stringify(app.ctx.state.decisionEvents),cloudBefore=h.doc.payload;
+ const CS=app.shim.window.CloudSync=h.factory();app.shim.window.dispatchEvent({type:'cloudsync'});
+ await app.ctx.cloudPull();app.ctx.cloudPushNow();await syncSettle(40);
+ assert.equal(CS.errorCode,'decision-account-mismatch','the hold names why');
+ assert.equal(h.doc.payload,cloudBefore,'the account\'s cloud is unchanged');
+ assert.equal(JSON.stringify(app.ctx.state.decisionEvents),events,'the answers here are unchanged');
+ assert.equal(app.ctx.state.decisionBaseline.account,'other@example.com','the answers here keep their own account');
+ assert.equal(app.ctx.state.decisionBaseline.inheritance,undefined,'nothing witnessed them into the account signed in to');
+});
+
+// #2504 safeguard: the answers here join only a cloud board whose own history
+// this app can read as the account's. A cloud board whose answers name
+// another account is held by name, as before, with nothing witnessed or sent.
+test('RISK first sign-in with a no-account board: a cloud board whose history is not the account\'s stays held by name',async t=>{
+ const source=await decisionRecoveryApp146('other@example.com');t.after(()=>{source.ctx.window.CloudSync.user=null;vm.runInContext('clearCloudRetry();clearTimeout(cloudTimer)',source.ctx);});
+ const cloud=JSON.parse(JSON.stringify(source.ctx.state));for(const key of ['syncAccount','syncIdentity','syncRev','syncDirty','decisionBase','syncRecords'])delete cloud[key];
+ assert.equal(cloud.decisionBaseline.account,'other@example.com');
+ const h=makeSyncHarness({remote:cloud,rev:5,delayMs:1}),at=Date.now(),here=await loadAppAtTime(at,{seed:2507});
+ t.after(()=>{here.shim.window.CloudSync&&(here.shim.window.CloudSync.user=null);vm.runInContext('clearCloudRetry();clearTimeout(cloudTimer);clearTimeout(saveTimer)',here.ctx);});
+ here.ctx.onAction('ok-quickstart',{});for(let i=0;i<12;i++)here.ctx.addTask('Device task '+i,false);
+ here.ctx.onAction('start-scan',{dataset:{mode:'descending'}});here.ctx.onAction('yes',{dataset:{candidate:here.ctx.state.candidateId,benchmark:here.ctx.state.chain.at(-1)}});
+ assert.ok(here.ctx.state.decisionEvents.some(row=>row.account===null));await here.ctx.persist();
+ const cloudBefore=h.doc.payload,events=JSON.stringify(here.ctx.state.decisionEvents);
+ const CS=here.shim.window.CloudSync=h.factory();here.shim.window.dispatchEvent({type:'cloudsync'});
+ await here.ctx.cloudPull();here.ctx.cloudPushNow();await syncSettle(40);
+ assert.equal(CS.errorCode,'decision-account-mismatch','the hold names why');
+ assert.equal(h.doc.payload,cloudBefore,'the cloud is unchanged');
+ assert.equal(JSON.stringify(here.ctx.state.decisionEvents),events,'the answers here are unchanged');
+});
+
+// #2504: Help says what a first sign-in does with a board that has no account
+// when the account's cloud already holds a board, as the tests above exercise,
+// and the December 17 notes say the hold is gone.
+test('RISK first sign-in with a no-account board: Help and the notes say the answers join the account and the cloud copy keeps its scan',()=>{
+ const answer=html.match(/<dt>What happens when I sign in with a board that has no account\?<\/dt><dd>([^<]*)<\/dd>/)?.[1]||'';
+ assert.match(answer,/the answers you made on this device join the account’s history/,'Help says the answers join the account');
+ assert.match(answer,/tasks from both are kept/,'Help says both boards\' tasks are kept');
+ assert.match(answer,/the account’s cloud copy keeps its current scan/,'Help says the cloud copy wins the scan');
+ assert.match(answer,/A board that still holds another account’s answers isn’t synced, and nothing is changed\./,'Help gives the limit');
+ assert.ok(answer.split(/\s+/).length<=130,'the answer stays within the 130-word limit');
+ const current=html.match(/<template id="appChangelogCurrent">([\s\S]*?)<\/template>/)?.[1]||'';
+ const day=current.match(/<h3>December 17, 2026<\/h3><ul>([\s\S]*?)<\/ul>/)?.[1]||'';
+ assert.match(day,/<li>Signing in from a board with no account that has answers of its own, to an account whose cloud already holds a board, no longer holds sync\./,'the notes name the fix');
 });
