@@ -22896,7 +22896,7 @@ test('RISK first sign-in with a no-account board: answers made here sync into an
 // sign-in. A board here with no account that still holds another account's
 // answers is not that board's own history: it stays held, by name, with the
 // cloud and the board here unchanged, rather than being given to this account.
-test('RISK first sign-in with a no-account board: another account\'s answers on it are never given to the account signed in to',async t=>{
+test('RISK first sign-in with a no-account board: another account’s answers on it are never given to the account signed in to',async t=>{
  const source=await decisionRecoveryApp146('other@example.com');t.after(()=>{source.ctx.window.CloudSync.user=null;vm.runInContext('clearCloudRetry();clearTimeout(cloudTimer)',source.ctx);});
  const board=JSON.parse(JSON.stringify(source.ctx.state));delete board.syncAccount;delete board.syncIdentity;delete board.syncRev;delete board.decisionBase;delete board.syncRecords;
  assert.equal(board.decisionBaseline.account,'other@example.com');assert.ok(board.decisionEvents.every(row=>row.account==='other@example.com'));
@@ -22917,7 +22917,7 @@ test('RISK first sign-in with a no-account board: another account\'s answers on 
 // #2504 safeguard: the answers here join only a cloud board whose own history
 // this app can read as the account's. A cloud board whose answers name
 // another account is held by name, as before, with nothing witnessed or sent.
-test('RISK first sign-in with a no-account board: a cloud board whose history is not the account\'s stays held by name',async t=>{
+test('RISK first sign-in with a no-account board: a cloud board whose history is not the account’s stays held by name',async t=>{
  const source=await decisionRecoveryApp146('other@example.com');t.after(()=>{source.ctx.window.CloudSync.user=null;vm.runInContext('clearCloudRetry();clearTimeout(cloudTimer)',source.ctx);});
  const cloud=JSON.parse(JSON.stringify(source.ctx.state));for(const key of ['syncAccount','syncIdentity','syncRev','syncDirty','decisionBase','syncRecords'])delete cloud[key];
  assert.equal(cloud.decisionBaseline.account,'other@example.com');
