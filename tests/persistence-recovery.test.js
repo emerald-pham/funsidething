@@ -18087,6 +18087,47 @@ test('RISK change records: a server-only repair of a damaged full copy publishes
  assert.equal(Object.hasOwn(repaired,'includedSeq'),false,'the repaired copy names no change records');
 });
 
+// #2509: a copy that names no change records (the repair above, a recovery's
+// publication, a file Restore) follows records the cloud already removed, so
+// the first record it keeps is numbered past 1. A device that applies the
+// records after it, in order, holds them all: its next full copy names them
+// and the cloud removes them, or every read applies them again for good. The
+// copy naming none is published here by the backend call a file Restore makes
+// (fileRestoreCloudWrite: push with no includedSeq), from a third device.
+test('RISK change records: after a copy that names no change records, such as a file Restore, the next full copy names the records its device holds and the cloud removes them',{timeout:240000},async t=>{
+ const {phone,laptop,docs}=await twoOpenDevices2417(t,answeringBoard2408({tasks:20,padBytes:0}));
+ const records=()=>cloudRecords2417(docs).map(row=>row.seq);
+ const first=phone.tap('no');
+ await until2417(()=>laptop.ctx.state.considered?.[first]==='no','positive control: the laptop applies the first answer');
+ await settledTogether([phone,laptop],[],{within:60000});
+ assert.equal(docs.get('users/owner').includedSeq,1,'positive control: a full copy names the first record');
+ await until2417(()=>records().length===0,'positive control: and the cloud removes it');
+ const restorer=await loadCloudBackendV2({sharedDocs:docs,timeoutMs:5000});t.after(()=>restorer.CS.suspend());
+ const read=await restorer.CS.pull();
+ const restored=await restorer.CS.push(read.payload,Date.now(),read.rev);
+ assert.equal(restored?.ok,true,'positive control: the restored copy publishes: '+JSON.stringify(restored));
+ assert.equal(Object.hasOwn(docs.get('users/owner'),'includedSeq'),false,'positive control: the restored copy names no change records');
+ // Each device's live listener reports the restored copy, as Firestore does.
+ for(const device of [phone,laptop]){
+  const root=device.backend.subscriptions.find(entry=>entry.active&&entry.reference.path==='users/owner');
+  assert.ok(root,'positive control: the device listens to the cloud copy');
+  device.backend.emitSnapshot(root,docs.get('users/owner'));
+ }
+ await until2417(()=>[phone,laptop].every(device=>device.ctx.state.syncRev===restored.rev),'positive control: both devices read the restored copy',60000);
+ await settledTogether([phone,laptop],[],{within:60000});
+ await new Promise(resolve=>setTimeout(resolve,300));
+ const second=phone.tap('no');
+ assert.equal(phone.ctx.state.considered?.[second],'no','positive control: the phone takes the second answer');
+ await until2417(()=>records().includes(2),'positive control: the second answer went up as record 2: '+JSON.stringify(records()));
+ await until2417(()=>laptop.ctx.state.considered?.[second]==='no','positive control: the laptop applies the second answer');
+ await settledTogether([phone,laptop],[],{within:60000});
+ const published=docs.get('users/owner');
+ assert.ok(published.rev>restored.rev,'positive control: a full copy landed after the restored one');
+ assert.equal(published.includedSeq,2,'the full copy names the record its device holds: '+JSON.stringify({includedSeq:published.includedSeq,records:records()}));
+ await until2417(()=>records().length===0,'and the cloud removes it: '+JSON.stringify(records()));
+ for(const device of [phone,laptop])assert.equal(device.ctx.state.considered?.[second],'no','each device keeps the answer');
+});
+
 // #2417 specialist review B1: an answer that leaves the sender's board
 // unprojectable goes as no change record, as its full copy does not go; the
 // other device shows no error and keeps syncing. #2459: #2395's path here (a
