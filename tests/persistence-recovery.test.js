@@ -2686,6 +2686,15 @@ test('RISK BACKUP FILE RESTORE: signed in, Undo of a restore keeps a task anothe
  await peer.ctx.cloudPull();await syncSettle(30);
  assert.ok(peer.ctx.state.tasks.some(task=>task.id==='t-new-2506'),'the device that added it keeps it');
 });
+// #2506 (signed-in part): the FAQ answer on Undo and Restore says what the
+// test above shows, a task another device added after a backup Restore stays
+// when Undo reverses that Restore (AGENTS.md: every user-facing change updates
+// its extended FAQ).
+test('RISK BACKUP FILE RESTORE: Help says Undo of a backup Restore keeps a task another device added after it',()=>{
+ const answer=html.match(/<dt>Can I undo, restore, or remove a task\?<\/dt><dd>([^<]*)<\/dd>/)?.[1]||'';
+ assert.match(answer,/keeping unrelated decisions/,'positive control: the existing answer is read');
+ assert.match(answer,/When Undo reverses a backup Restore, it keeps any task another device added after that Restore\./,'Help says Undo of a Restore keeps a later task from another device');
+});
 // #2506: a task deleted on a board with no account stays deleted when a
 // restore brings it back and Undo takes the restore away. Without the restore
 // and Undo, the first sign-in deletes it from the account; so it does with
