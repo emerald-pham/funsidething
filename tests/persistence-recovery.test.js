@@ -22505,3 +22505,59 @@ test('RISK unreadable browser head (#2511): an edit over a protected head copy t
   assert.ok(vm.runInContext('lastDeviceSaveIssue',ctx),'the save issue is recorded for Settings and retry ('+unreadable+')');
  }
 });
+
+// #2397: a Can't whose time runs past 2 AM is cleared by the 2 AM reset with no
+// decision row of its own. The decision replay still projected the Can't until
+// its own minutes ran out, so the next push held sync with
+// unprojectable-decision-evidence until then. The board that already holds this
+// state is reopened from the device store too, as old saved boards are.
+test('RISK 2 AM reset (#2397): a Can’t the 2 AM reset clears before its own time ends still syncs, also after reopening',{timeout:60000},async t=>{
+ const {IDBFactory}=await import('fake-indexeddb');
+ const at=new Date(2026,9,16,1,45,0,0).getTime(),reset=new Date(2026,9,16,2,0,0,0).getTime();
+ const taskId='reset-cant-target',secondTaskId='reset-cant-second',benchmarkId='reset-cant-benchmark';
+ const initial=syncState({tasks:[syncTask(taskId,'Reset Can’t task'),syncTask(secondTaskId,'Second reset task'),syncTask(benchmarkId,'Reset benchmark')],
+  chain:[benchmarkId],candidateId:taskId,mode:'scan',passStartedAt:at-60000,passId:'reset-cant-pass',
+  settings:{horizonMin:60,thresholdPct:25,samples:250,cantMin:30,workedHours:8,theme:'system',scanMode:'descending'},
+  syncRev:4,syncAccount:'e@example.com',syncDirty:false});
+ const remote=JSON.parse(JSON.stringify(initial));
+ for(const key of ['syncRev','syncAccount','syncDirty','lastCloudServerAt','protectedBackupIds'])delete remote[key];
+ const h=makeSyncHarness({remote,rev:4,delayMs:5}),indexedDBProvider=new IDBFactory(),deviceDbName='reset-cant-2397-'+Date.now()+'-'+Math.random();
+ const cloudFactory=()=>{const CS=h.factory();CS.ready=false;return CS;};
+ const apps=[];
+ const close=async target=>{if(!target||target.closed2397)return;target.closed2397=true;
+  try{target.ctx.window.CloudSync.user=null;target.ctx.suspendCloudSync();vm.runInContext('clearTimeout(saveTimer);clearTimeout(cloudTimer);clearCloudRetry()',target.ctx);}catch{}
+  try{await target.ctx.window.ScannerDeviceStore?.close?.();}catch{}};
+ t.after(async()=>{for(const target of apps)await close(target);});
+ const app=await loadAppAtTime(at,{seedStorage:{[SYNC_STORE_KEY]:JSON.stringify(initial),[LOCAL_HEAD_KEY]:JSON.stringify(initial)},indexedDBProvider,deviceDbName,cloudSyncFactory:cloudFactory});apps.push(app);
+ await app.ctx.cloudPull();app.ctx.window.CloudSync.ready=false;
+ assert.equal(app.ctx.state.candidateId,taskId,'the scanner offers the task about to be marked');
+ app.ctx.onAction('cant',{dataset:{candidate:taskId,benchmark:benchmarkId}});
+ assert.equal(app.ctx.state.considered[taskId],'cant','the real scanner action marks Can’t at 01:45');
+ assert.ok(at+30*60000>reset,'the 30-minute Can’t would run past the 2 AM reset');
+ assert.equal(await app.ctx.persist(),true,'the Can’t is saved on the device');
+ app.ctx.window.CloudSync.ready=true;await app.ctx.cloudPull();await app.ctx.cloudPushNow();
+ await settleSavedViewPublication(app,h,'Can’t before the 2 AM reset');
+ assert.equal(app.ctx.window.CloudSync.errorCode,undefined,'the Can’t itself syncs');
+ assert.equal(h.remoteState().considered[taskId],'cant','the cloud has the Can’t');
+ app.ctx.window.CloudSync.ready=false;
+
+ const afterReset=reset+5*60000;
+ setFakeTime(app.ctx,afterReset);app.shim.window.dispatchEvent({type:'focus'});
+ assert.notEqual(app.ctx.state.passId,'reset-cant-pass','the 2 AM reset starts a new pass');
+ assert.equal(app.ctx.state.considered[taskId],undefined,'the 2 AM reset clears the Can’t before its own 30 minutes end');
+ assert.equal(await app.ctx.persist(),true,'the reset board is saved on the device');
+ app.ctx.window.CloudSync.ready=true;await app.ctx.cloudPull();await app.ctx.cloudPushNow();
+ await settleSavedViewPublication(app,h,'the 2 AM reset after a Can’t');
+ assert.equal(app.ctx.window.CloudSync.errorCode,undefined,'the next push after the reset is not held');
+ assert.equal(app.ctx.window.CloudSync.status==='error',false,'sync shows no error');
+ assert.equal(h.remoteState().passId,app.ctx.state.passId,'the cloud has the reset pass');
+ assert.equal(h.remoteState().considered[taskId],undefined,'the cloud has the Can’t cleared, as the board shows');
+ await close(app);
+
+ const reopened=await loadAppAtTime(afterReset+60000,{indexedDBProvider,deviceDbName,cloudSyncFactory:cloudFactory});apps.push(reopened);
+ assert.equal(reopened.ctx.state.considered[taskId],undefined,'the saved board reopens with the Can’t cleared');
+ reopened.ctx.window.CloudSync.ready=true;await reopened.ctx.cloudPull();await reopened.ctx.cloudPushNow();
+ await settleSavedViewPublication(reopened,h,'reopened board after the 2 AM reset');
+ assert.equal(reopened.ctx.window.CloudSync.errorCode,undefined,'the reopened board syncs without a hold');
+ assert.equal(h.remoteState().considered[taskId],undefined,'the cloud still has the Can’t cleared');
+});
