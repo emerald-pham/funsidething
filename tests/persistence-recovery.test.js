@@ -2824,6 +2824,64 @@ test('RISK BACKUP FILE RESTORE: signed out, Undo of a restore on a board with no
   assert.equal(Object.hasOwn(signedIn,'deviceRemovedTaskIds'),false,'the saved board under the account no longer lists the removal on this device');
  });
 });
+// #2506 review B4: a backup saved on this device after an Undo of a restore
+// carries this device's list of the tasks that Undo took away. Restoring that
+// backup from Settings, after a later restore brought such a task back, merged
+// the current board into the backup by the backup's own list and so took the
+// task away, with no recorded deletion and nothing said, although the restore
+// asks "Tasks without a recorded deletion will stay." A restore replaces the
+// board deliberately, so the list it brings takes nothing away. Review N10:
+// the restore that brought the task back also left it on the list until the
+// next ordinary save, and a backup saved before then carried that entry.
+test('RISK BACKUP FILE RESTORE: signed out, restoring a backup saved after Undo of a restore keeps the task a later restore brought back, in browser storage and on the device store',async t=>{
+ const {IDBFactory}=await import('fake-indexeddb');
+ for(const mode of ['browser storage','device store'])await t.test(mode,async t=>{
+  const device=mode==='device store',storage=sharedScannerStorage();
+  const h=makeSyncHarness({remote:null,rev:0,delayMs:1});
+  const backend=Object.assign(h.factory(),{user:null,status:'signed-out',errorStage:null,errorCode:null});
+  storage.setItem(SYNC_STORE_KEY,JSON.stringify(syncState({tasks:[syncTask('g-1-2506b4','Board task')]})));
+  const target=await loadBackupFileFixtureApp({sharedStorage:storage,...(device?{indexedDBProvider:new IDBFactory(),deviceDbName:'guest-undo-listed-backup-2506-b4-'+Date.now()+'-'+Math.random(),deviceOpenTimeoutMs:30000}:{}),cloudSyncFactory:()=>backend});
+  t.after(async()=>{try{target.ctx.window.CloudSync.user=null;target.ctx.suspendCloudSync();}catch{}await target.dispose();});
+  assert.equal(vm.runInContext('deviceStorageAuthority',target.ctx),device,'fixture: the board is kept in '+mode);
+  const toast=()=>target.shim.document.getElementById('toast').textContent;
+  const ids=()=>target.ctx.state.tasks.map(task=>task.id).sort();
+  const listed=board=>Object.keys(board?.deviceRemovedTaskIds||{}).sort();
+  const savedBoard=async()=>JSON.parse(await vm.runInContext('deviceStorageAuthority?deviceStore.readHead().then(head=>head?.payload):Promise.resolve(localStorage.getItem(STORE_KEY))',target.ctx));
+  assert.equal(await target.ctx.persist(),true,'fixture: the board is saved');await syncSettled(target.ctx);
+  assert.equal(target.ctx.state.syncAccount??null,null,'fixture: the board has no account');
+  const incoming=JSON.parse(target.ctx.currentBoardExportPayload());
+  incoming.tasks.push({...syncTask('f-1-2506b4','Only in the file'),createdAt:2});
+  const file=JSON.stringify(incoming);
+  assert.equal(await pasteIntoRestore2247(target,file),true,'Restore previews the file: '+toast());
+  assert.equal(await target.ctx.onAction('confirm-file-restore',{}),true,'Restore applies it: '+toast());await syncSettled(target.ctx);
+  assert.equal(await target.ctx.onAction('undo',{}),true,'Undo undoes the restore: '+toast());await syncSettled(target.ctx);
+  assert.deepEqual(ids(),['g-1-2506b4'],'fixture: Undo takes the task only the file had away');
+  assert.deepEqual(listed(target.ctx.state),['f-1-2506b4'],'fixture: this device lists the task Undo took away');
+  // A manual backup is saved while the task is listed.
+  const backupsBefore=(await backupRowsWithText(target.ctx)).length;
+  target.ctx.onAction('make-manual-backup',{});
+  const deadline=Date.now()+10000;let rows=[];
+  while(Date.now()<deadline&&(rows=await backupRowsWithText(target.ctx)).length<=backupsBefore)await syncSettle(20);
+  const manual=rows.filter(row=>row.kind==='manual').at(-1);
+  assert.ok(manual,'fixture: the manual backup is saved: '+toast());
+  assert.deepEqual(JSON.parse(manual.payload).tasks.map(task=>task.id),['g-1-2506b4'],'fixture: the backup holds the board after the Undo');
+  assert.deepEqual(listed(JSON.parse(manual.payload)),['f-1-2506b4'],'fixture: the backup carries this device’s list');
+  // The same file is restored again, so the board holds the task again.
+  assert.equal(await pasteIntoRestore2247(target,file),true,'Restore previews the file again: '+toast());
+  assert.equal(await target.ctx.onAction('confirm-file-restore',{}),true,'Restore applies it again: '+toast());await syncSettled(target.ctx);
+  assert.deepEqual(ids(),['f-1-2506b4','g-1-2506b4'],'fixture: the second restore brings the task back');
+  const afterSecond={state:listed(target.ctx.state),saved:listed(await savedBoard())};
+  // The backup saved after the Undo is restored from Settings. Its Restore
+  // button's action (restore-local-backup) hands the id to this handler and
+  // returns before it finishes, so the test awaits the handler itself.
+  target.ctx.openSettings();
+  assert.equal(await target.ctx.restoreDurableBackupById(manual.id),true,'the backup is restored: '+toast());await syncSettled(target.ctx);
+  assert.deepEqual(ids(),['f-1-2506b4','g-1-2506b4'],'restoring the backup keeps the task the board held, which has no recorded deletion');
+  assert.deepEqual((await savedBoard()).tasks.map(task=>task.id).sort(),['f-1-2506b4','g-1-2506b4'],'and so does the saved board');
+  assert.deepEqual(listed(target.ctx.state),[],'this device no longer lists the task the board holds');
+  assert.deepEqual(afterSecond,{state:[],saved:[]},'the restore that brought the task back no longer lists it, on the board or in its save');
+ });
+});
 test('RISK BACKUP FILE RESTORE: signed in to its account, a large board file restores with its tasks, decisions, History order, deletion and clear records and decision baseline',async t=>{
  const {IDBFactory}=await import('fake-indexeddb'),{ACCOUNT,file,exported}=await signedInLargeBoardFile2247();
  const at=Date.now(),initial=syncState({contexts:[{id:'home',name:'Home',active:true}],tasks:[{...syncTask('signed-in-target-2247','Signed-in board before restore'),ctx:['home']}],listOpen:true,seenQuickStart:true,syncAccount:ACCOUNT,syncRev:4,syncDirty:false});

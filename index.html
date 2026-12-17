@@ -3230,7 +3230,9 @@ function reopenTask(task,current=task){
    the copy merged into it have no account; a cloud copy is merged with its
    account set, so the first sign-in keeps any of these tasks the account's
    cloud holds. It never takes a task away from a board that holds one, so a
-   later Restore that brings one back wins. */
+   later Restore that brings one back wins. Backups saved here keep the
+   board's device-only keys, this list too; restoring one drops the list it
+   brings (#2506 review B4). */
 const DEVICE_REMOVED_TASKS_KEY="deviceRemovedTaskIds";
 function deviceRemovedTasks(winner,other){
   const ids=winner?.[DEVICE_REMOVED_TASKS_KEY];
@@ -22002,6 +22004,11 @@ async function restoreDurableBackupById(id){
     next.restoredHistoryIds||={};next.restoredHistoryOps||={};
     for(const row of next.workLog)if(state.clearedHistoryIds?.[historyEntryKey(row)])noteRestoreIntent(next,historyEntryKey(row),"clearedHistoryIds","restoredHistoryIds","restoredHistoryOps","clearedAfterRestoreOps");
     for(const task of next.tasks){const current=state.tasks.find(t=>t.id===task.id);replaceTaskWoop(task,current);replaceTaskPostpone(task,current);replaceTaskComparison(task,current);replaceTaskPrerequisites(task,current);if(current?.done&&!task.done)reopenTask(task,current);}
+    // #2506 review B4: a backup saved here after an Undo of a restore keeps
+    // this device's list of the tasks it took away. Restoring it is a chosen
+    // replacement, so that older list takes no task the board holds again;
+    // replaceState gives the board this board's own list.
+    delete next[DEVICE_REMOVED_TASKS_KEY];
     mergeUndeletedTasks(next,state);pushUndo("replacement");replaceState(next,{replacement:true});applyTheme();baseUpdatedAt=Date.now();initializeReplacedScan();recomputeRanks();render();
     state.updatedAt=Date.now();state.syncDirty=true;sealUndoFrame();
     if(!await persist(deviceStorageAuthority,safetyCopy.id)){
@@ -22544,6 +22551,11 @@ async function prepareFileRestoreCandidate(p,next){
   if(p.restoreAccount&&(p.boundAccount??null)===null&&!p.unacceptedSource){
     p.next.syncRev=0;delete p.next.lastCloudServerAt;p.next.decisionBase=null;delete p.next.syncRecords;
   }
+  // #2506 review N10: this board is saved as it is, and installFileRestoreState
+  // puts its device-only keys back after replaceState's prune. Pruning here
+  // keeps a task the restore brings back, or the list of a board that takes
+  // an account, out of the save and of backups made before the next save.
+  pruneDeviceRemovedTasks(p.next);
   p.next.updatedAt=Date.now();
   const originalState=state,generation=chanceGeneration;
   try{state=p.next;initializeReplacedScan();p.next=state;}
