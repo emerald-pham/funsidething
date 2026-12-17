@@ -18128,6 +18128,103 @@ test('RISK change records: after a copy that names no change records, such as a 
  for(const device of [phone,laptop])assert.equal(device.ctx.state.considered?.[second],'no','each device keeps the answer');
 });
 
+// #2512: a record whose write committed but whose reply was lost is sent
+// again (after the next read, or after reopening). Once a full copy included
+// it and the cloud removed it, the resend found no record and created it again
+// under a new number, so every device applied the stale answer over whatever
+// the board had become since: here the board before the answer, which a
+// Restore on the other device had put back.
+test('RISK change records: a record whose reply was lost is not created again under a new number after a full copy included it and the cloud removed it, and its answer does not come back over a newer board',{timeout:240000},async t=>{
+ const {phone,laptop,docs}=await twoOpenDevices2417(t,answeringBoard2408({tasks:20,padBytes:0}));
+ // The board before the answer, kept as a file is.
+ const beforeAnswer=laptop.ctx.currentBoardExportPayload();
+ const recordRows=()=>[...docs].filter(([path])=>path.startsWith('users/owner/changeRecords/')).map(([path,row])=>({id:path.split('/').at(-1),seq:row.seq}));
+ // The record's transaction commits and its reply is lost, as a timeout or a
+ // dropped connection loses it.
+ let lostId=null;
+ phone.faults.afterTransaction=async rows=>{
+  if(lostId!==null)return;
+  const made=[...rows.keys()].find(path=>path.startsWith('users/owner/changeRecords/'));
+  if(made){lostId=made.split('/').at(-1);throw Object.assign(Error('Synthetic lost change record reply'),{code:'unavailable'});}
+ };
+ // Every later send waits until the cloud has removed the record and a newer board replaced the answer.
+ const gate=deferredSyncFixture(),append=phone.backend.CS.appendChangeRecord;let sends=0;t.after(()=>gate.resolve());
+ phone.backend.CS.appendChangeRecord=async record=>{if(sends++>0)await gate.promise;return append(record);};
+ const candidate=phone.tap('no');
+ assert.equal(phone.ctx.state.considered?.[candidate],'no','positive control: the phone takes the No');
+ await until2417(()=>lostId!==null,'positive control: the record committed and its reply was lost');
+ assert.deepEqual(recordRows(),[{id:lostId,seq:1}],'positive control: the cloud holds the record as number 1');
+ await until2417(()=>laptop.ctx.state.considered?.[candidate]==='no','positive control: the laptop applies the record');
+ await until2417(()=>docs.get('users/owner').includedSeq>=1&&recordRows().length===0,'positive control: a full copy includes the record and the cloud removes it: '+JSON.stringify(recordRows()),60000);
+ // Each device's live listener reports the newest cloud copy, as Firestore does.
+ const hear=device=>{
+  const root=device.backend.subscriptions.find(entry=>entry.active&&entry.reference.path==='users/owner');
+  assert.ok(root,'positive control: the device listens to the cloud copy');
+  device.backend.emitSnapshot(root,docs.get('users/owner'));
+ };
+ hear(phone);hear(laptop);
+ await until2417(()=>laptop.ctx.state.syncRev===docs.get('users/owner').rev&&phone.ctx.state.syncRev===docs.get('users/owner').rev,'positive control: both devices have read the full copy that includes it',60000);
+ await syncSettled(laptop.ctx,{within:60000});
+ // On the laptop, Restore puts back the board before the answer and publishes it.
+ const revisionBefore=docs.get('users/owner').rev;
+ assert.equal(await pasteIntoRestore2247(laptop,beforeAnswer),true,'positive control: Restore previews the board: '+laptop.shim.document.getElementById('toast').textContent);
+ assert.equal(await laptop.ctx.onAction('confirm-file-restore',{}),true,'positive control: Restore applies it: '+laptop.shim.document.getElementById('toast').textContent);
+ await until2417(()=>docs.get('users/owner').rev>revisionBefore,'positive control: the restored board publishes',60000);
+ const restored=docs.get('users/owner').rev;
+ hear(phone);
+ await until2417(()=>[phone,laptop].every(device=>device.ctx.state.syncRev>=restored),'positive control: both devices read the restored board',60000);
+ for(const [name,device] of [['phone',phone],['laptop',laptop]])
+  assert.notEqual(device.ctx.state.considered?.[candidate],'no','positive control: the '+name+'’s restored board does not hold the answer');
+ const writesBefore=phone.backend.docWrites.filter(write=>write.type==='set'&&write.path==='users/owner/changeRecords/'+lostId).length;
+ assert.equal(writesBefore,1,'positive control: the record was written once');
+ // The phone sends the record again.
+ gate.resolve();
+ await settledTogether([phone,laptop],[],{within:60000});
+ assert.ok(sends>=2,'positive control: the phone tried to send the record again: '+sends);
+ assert.equal(phone.backend.docWrites.filter(write=>write.type==='set'&&write.path==='users/owner/changeRecords/'+lostId).length,1,
+  'the record is not created again: '+JSON.stringify(recordRows()));
+ assert.deepEqual(recordRows().filter(row=>row.id===lostId),[],'the cloud holds no record of it under a new number');
+ for(const [name,device] of [['phone',phone],['laptop',laptop]])
+  assert.notEqual(device.ctx.state.considered?.[candidate],'no','the stale answer does not come back over the '+name+'’s newer board');
+ assert.notEqual((await cloudCopy2408(docs)).considered?.[candidate],'no','nor over the cloud copy');
+});
+// #2512: the same send after reopening, from the record's row on the device,
+// which the closed page never marked sent.
+test('RISK change records: a record whose reply was lost before the app closed is not created again after reopening, once a full copy included it and the cloud removed it',{timeout:240000},async t=>{
+ const docs=new Map();
+ const phone=await answeringDevice2408(t,{board:answeringBoard2408({tasks:20,padBytes:0}),docs,saveMs:0});
+ phone.ctx.onAction('start-scan',{dataset:{}});
+ await syncSettled(phone.ctx,{within:60000});
+ const laptop=await answeringDevice2408(t,{docs,storage:sharedScannerStorage(),saveMs:0,dropDatabase:true});
+ await settledTogether([phone,laptop],[],{within:60000});
+ await new Promise(resolve=>setTimeout(resolve,300));
+ const recordRows=()=>[...docs].filter(([path])=>path.startsWith('users/owner/changeRecords/')).map(([path,row])=>({id:path.split('/').at(-1),seq:row.seq}));
+ let lostId=null;
+ phone.faults.afterTransaction=async rows=>{
+  if(lostId!==null)return;
+  const made=[...rows.keys()].find(path=>path.startsWith('users/owner/changeRecords/'));
+  if(made){lostId=made.split('/').at(-1);throw Object.assign(Error('Synthetic lost change record reply'),{code:'unavailable'});}
+ };
+ // The phone's own full copy waits, so the phone closes with the answer sent only as that record.
+ holdFullCopy2417(t,phone);
+ const candidate=phone.tap('no');
+ await until2417(()=>lostId!==null,'positive control: the record committed and its reply was lost');
+ await until2417(()=>laptop.ctx.state.considered?.[candidate]==='no','positive control: the laptop applies the record');
+ const row=(await phone.ctx.window.ScannerDeviceStore.listChangeRecords(phone.backend.CS.recoveryIdentity())).find(entry=>entry.id===lostId);
+ assert.equal(row?.sentSeq,null,'positive control: the phone’s row of the record is not marked sent');
+ await phone.close();
+ // The laptop's next full copy includes the record, and the cloud removes it.
+ laptop.ctx.addTask('Added on the laptop after the answer');assert.equal(await laptop.ctx.persist(),true);
+ await until2417(()=>docs.get('users/owner').includedSeq>=1&&recordRows().length===0,'positive control: a full copy includes the record and the cloud removes it: '+JSON.stringify(recordRows()),60000);
+ const reopened=await answeringDevice2408(t,{docs,indexedDB:phone.indexedDB,dbName:phone.dbName,storage:phone.storage,saveMs:0,dropDatabase:true});
+ await settledTogether([reopened,laptop],[],{within:60000});
+ assert.equal(reopened.ctx.state.considered?.[candidate],'no','positive control: the reopened phone holds the answer');
+ assert.deepEqual(reopened.backend.docWrites.filter(write=>write.type==='set'&&write.path==='users/owner/changeRecords/'+lostId),[],
+  'the reopened phone does not create the record again: '+JSON.stringify(recordRows()));
+ assert.deepEqual(recordRows().filter(entry=>entry.id===lostId),[],'the cloud holds no record of it under a new number');
+ assert.equal((await cloudCopy2408(docs)).considered?.[candidate],'no','and the cloud copy holds the answer');
+});
+
 // #2417 specialist review B1: an answer that leaves the sender's board
 // unprojectable goes as no change record, as its full copy does not go; the
 // other device shows no error and keeps syncing. #2459: #2395's path here (a
