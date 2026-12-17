@@ -10868,14 +10868,20 @@ async function cloudPull({records=false}={}){
     // no longer go to an empty account either. The join is now checked on a
     // copy first; one the checks below would hold is not made, and the board
     // stays exactly as it was, held by name as before #2504.
+    // #2504 independent review B3: "the checks below" include the cloud
+    // copy's own, which the join check skipped. A cloud board holding a row
+    // this app cannot read was held after the join had rewritten this board's
+    // baseline to name the account, and the next save stored it, so a later
+    // first sign-in to an empty account was held too. The join check now runs
+    // readDecisionIssue, the very checks below, with the same time.
+    const effectiveNow=Date.now();
     const joinable=guestAnswers&&(cloudBaseline===undefined||supportedDecisionBaseline(cloudBaseline,acct));
     if(!switchedAccount && state.syncAccount==null
       && (Object.hasOwn(state,"decisionBaseline") || Array.isArray(state.decisionEvents) && state.decisionEvents.length)
-      && (!haveRemote || joinable && !decisionJoinIssue(state,acct,cloudBaseline,remoteState))){
+      && (!haveRemote || joinable && !decisionJoinIssue(state,acct,cloudBaseline,remoteState,effectiveNow))){
       if(!await inheritDecisionAuthority(state,acct,"guest-first-empty-account",null,null,cloudBaseline))return;
       if(!pullStillCurrent())return;
     }
-    const effectiveNow=Date.now();
     // #2458: each read checked both copies' whole decision evidence, also when
     // the cloud still held exactly the copy this device acknowledged, and
     // every read again (an opening reads three or four times: sign-in,
@@ -10901,15 +10907,12 @@ async function cloudPull({records=false}={}){
       Number.isSafeInteger(remote.rev)&&remote.rev===state.syncRev&&remoteThrough<=boardRecordsThrough(state)&&
       remote.payload===remoteFullPayload&&remotePayload===remoteFullPayload&&remotePayload===boardCloudText;
     const checkRemote=haveRemote&&!remoteCovered,checkBoard=!switchedAccount&&!boardClear;
-    const decisionIssue=(checkRemote && decisionEvidenceIssue(remoteState,acct,false)) || (checkBoard && decisionEvidenceIssue(state,acct,false));
     // Unknown authority cannot be projected coherently. Keep both exact copies
     // where they already live until a compatible app can understand them.
+    // Unknown authority cannot be projected coherently. Keep both exact copies
+    // where they already live until a compatible app can understand them.
+    const decisionIssue=readDecisionIssue(state,checkRemote?remoteState:null,acct,effectiveNow,{checkBoard,compare:!switchedAccount});
     if(decisionIssue){reportCloudReconcileError(decisionIssue);return;}
-    if(!switchedAccount && checkRemote && conflictingDecisionEvidence(state,remoteState)){
-      reportCloudReconcileError("conflicting-decision-evidence");return;
-    }
-    const sourceProjectionIssue=(checkRemote && decisionProjectionIssue(remoteState,true,effectiveNow)) || (checkBoard && decisionProjectionIssue(state,true,effectiveNow));
-    if(sourceProjectionIssue){reportCloudReconcileError(sourceProjectionIssue);return;}
     // A board whose exact payload is already confirmed in its old account's
     // cloud only needs the normal seven-day safety copy. Unsynced work must
     // survive until the user deliberately clears its recovery copy.
@@ -14506,11 +14509,21 @@ function inheritedDecisionBaseline(board,targetAccount,reason,joinBaseline=undef
 }
 // #2504 review B2: the evidence check a first sign-in's join would meet,
 // run on a copy that has the joined baseline, or null when there is none.
-function decisionJoinIssue(board,account,cloudBaseline,cloudBoard){
+// Review B3: the cloud copy's own checks too, as cloudPull runs them.
+function decisionJoinIssue(board,account,cloudBaseline,cloudBoard,effectiveNow){
   const baseline=inheritedDecisionBaseline(board,account,"guest-first-empty-account",cloudBaseline);
   if(!baseline)return "unsupported-decision-evidence";
-  const joined={...board,decisionBaseline:baseline};
-  return decisionEvidenceIssue(joined,account)||(cloudBoard&&conflictingDecisionEvidence(joined,cloudBoard)?"conflicting-decision-evidence":null);
+  return readDecisionIssue({...board,decisionBaseline:baseline},cloudBoard,account,effectiveNow);
+}
+// The decision checks a cloud read makes of this board and the cloud copy
+// (cloudBoard, or null when the read proved it needs none), in the order that
+// names a hold: both copies' evidence, facts that differ between them, then
+// both projections. cloudPull runs them, and so does a first sign-in's join
+// check (#2504 review B3), so the join is made only where these pass.
+function readDecisionIssue(board,cloudBoard,account,effectiveNow,{checkBoard=true,compare=true}={}){
+  return (cloudBoard && decisionEvidenceIssue(cloudBoard,account,false)) || (checkBoard && decisionEvidenceIssue(board,account,false))
+    || (compare && cloudBoard && conflictingDecisionEvidence(board,cloudBoard) ? "conflicting-decision-evidence" : null)
+    || (cloudBoard && decisionProjectionIssue(cloudBoard,true,effectiveNow)) || (checkBoard && decisionProjectionIssue(board,true,effectiveNow)) || null;
 }
 function decisionBaselineRatings(baseline){
   const values=new Map(),conflicts=new Set();

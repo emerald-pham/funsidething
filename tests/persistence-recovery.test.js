@@ -23102,6 +23102,69 @@ test('RISK first sign-in with a no-account board: answers here on tasks the acco
  assert.equal(h.doc.payload,cloudBefore,'the first account\'s cloud is still unchanged');
 });
 
+// #2504 independent review B3: the join was checked against this board's own
+// checks only, not the cloud copy's, which follow it. An account whose cloud
+// board holds one answer row this app version cannot read (a newer app's row
+// kind, or damaged data) is held after the join, as on the release base, but
+// the join had already rewritten this board's baseline to name that account,
+// and the next save stored it. A later first sign-in to another account with
+// an empty cloud was then held ("unprojectable-decision-evidence") where the
+// base syncs. The join is now made only when the cloud copy's checks pass too.
+test('RISK first sign-in with a no-account board: a cloud board with an answer this app can’t read changes nothing on the board, keeps the released hold and still lets it sync into another account’s empty cloud',async t=>{
+ const at=Date.parse('2026-12-17T15:00:00Z'),h=makeSyncHarness({remote:null,rev:0,delayMs:1}),apps=[];
+ t.after(()=>{for(const app of apps){app.shim.window.CloudSync&&(app.shim.window.CloudSync.user=null);vm.runInContext('clearCloudRetry();clearTimeout(cloudTimer);clearTimeout(saveTimer)',app.ctx);}});
+ const control=app=>({dataset:{candidate:app.ctx.state.candidateId,benchmark:app.ctx.state.chain.at(-1)}});
+ const answer=(app,kind)=>{const c=control(app);assert.ok(c.dataset.candidate,'a candidate is offered');app.ctx.onAction(kind,c);return c.dataset.candidate;};
+ // The account's own board, answered and published from another device.
+ const other=await loadAppAtTime(at,{seed:2504,cloudSyncFactory:h.factory});apps.push(other);
+ await other.ctx.cloudPull();other.ctx.onAction('ok-quickstart',{});for(let i=0;i<12;i++)other.ctx.addTask('Cloud task '+i,false);
+ other.ctx.onAction('start-scan',{dataset:{mode:'descending'}});answer(other,'no');answer(other,'yes');
+ other.ctx.cloudPushNow();await settleSavedViewPublication(other,h,'the account board reaches the cloud');
+ // A newer app's answer row, which this app cannot read, lands in that cloud.
+ const remote=h.remoteState();assert.ok(remote.decisionBaseline,'fixture: the cloud board has a decision baseline');
+ remote.decisionEvents=[...(remote.decisionEvents||[]),{v:9,id:'future-row-1',kind:'future-kind',account:'e@example.com',at:at+1000}];
+ h.writeBehindBack(remote);
+ setFakeTime(other.ctx,at+60000);
+ // This device: no account, its own tasks and answers, none on the cloud's tasks.
+ const here=await loadAppAtTime(at+60000,{seed:2505});apps.push(here);
+ here.ctx.onAction('ok-quickstart',{});for(let i=0;i<12;i++)here.ctx.addTask('Device task '+i,false);
+ here.ctx.onAction('start-scan',{dataset:{mode:'descending'}});answer(here,'yes');answer(here,'no');
+ const answered=here.ctx.state.decisionEvents.filter(row=>row.kind!=='current-choice');
+ assert.ok(answered.length>=2&&answered.every(row=>row.account===null),'answers made here, with no account');
+ assert.equal(here.ctx.state.decisionBaseline?.account??null,null,'fixture: the baseline here names no account');
+ assert.equal(await here.ctx.persist(),true,'the answers are saved on the device');
+ const before=JSON.stringify(here.ctx.state),storedBefore=here.shim.localStorage.getItem(SYNC_STORE_KEY),cloudBefore=h.doc.payload,cloudRev=h.doc.rev;
+ const joinsPrepared=()=>here.ctx.readLocalBackups().filter(row=>row.kind==='before-decision-inheritance').length,preparedBefore=joinsPrepared();
+ // The real sign-in, then a later pull.
+ const CS=here.shim.window.CloudSync=h.factory();here.shim.window.dispatchEvent({type:'cloudsync'});
+ for(const pull of ['first','later']){
+  await here.ctx.cloudPull();here.ctx.cloudPushNow();await syncSettle(60);
+  assert.equal(CS.errorCode,'unsupported-decision-evidence','the '+pull+' pull keeps the released hold: '+CS.errorCode);
+  assert.equal(here.ctx.state.decisionBaseline?.account??null,null,'the '+pull+' pull leaves the baseline here naming no account, as its answers do');
+  assert.equal(here.ctx.state.decisionBaseline?.inheritance,undefined,'the '+pull+' pull witnesses nothing into the account');
+  assert.equal(JSON.stringify(here.ctx.state),before,'the board here is unchanged after the '+pull+' pull');
+  assert.equal(here.shim.localStorage.getItem(SYNC_STORE_KEY),storedBefore,'the board saved on the device is unchanged after the '+pull+' pull');
+  assert.equal(h.doc.payload,cloudBefore,'the account\'s cloud is unchanged after the '+pull+' pull');
+  assert.equal(h.doc.rev,cloudRev,'the account\'s cloud revision is unchanged after the '+pull+' pull');
+ }
+ assert.equal(joinsPrepared(),preparedBefore,'no join was prepared: nothing was saved for one');
+ // As on the release base, an ordinary later save, then this board's first
+ // sign-in to another account, whose cloud is empty, syncs.
+ here.ctx.addTask('A later task here',false);assert.equal(await here.ctx.persist(),true,'an ordinary later save');
+ const raw=here.shim.localStorage.getItem(SYNC_STORE_KEY);
+ assert.equal(JSON.parse(raw).decisionBaseline?.account??null,null,'the saved board\'s baseline names no account');
+ const empty=makeSyncHarness({remote:null,rev:0,delayMs:1});
+ const later=await loadAppAtTime(at+120000,{seed:2506,seedStorage:{[SYNC_STORE_KEY]:raw,[LOCAL_HEAD_KEY]:raw},cloudSyncFactory:()=>{const B=empty.factory();B.user='b@example.com';return B;}});apps.push(later);
+ await later.ctx.cloudPull();later.ctx.cloudPushNow();await syncSettle(60);
+ const B=later.shim.window.CloudSync;
+ assert.equal(B.errorCode||null,null,'the first sign-in to an account with an empty cloud is not held: '+B.errorCode);
+ await settleSavedViewPublication(later,empty,'the board reaches the other account\'s empty cloud');
+ assert.equal(later.ctx.state.syncAccount,'b@example.com','the board takes the other account');
+ const sent=new Set(empty.remoteState().decisionEvents.map(row=>row.id));
+ for(const row of answered)assert.ok(sent.has(row.id),'answer '+row.id+' reaches the other account\'s cloud');
+ assert.equal(h.doc.payload,cloudBefore,'the first account\'s cloud is still unchanged');
+});
+
 // #2504: Help says what a first sign-in does with a board that has no account
 // when the account's cloud already holds a board, as the tests above exercise,
 // and the December 17 notes say the hold is gone.
