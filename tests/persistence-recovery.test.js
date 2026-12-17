@@ -22460,3 +22460,26 @@ test('RISK answer shows first (#2484): signed in on the large board, after ten Y
  }
  assert.equal(cloud.rev,ctx.state.syncRev,'and this device is acknowledged at the cloud’s revision');
 });
+
+// #2508: a page closed, swiped away or evicted runs no more timers, so an
+// ordinary edit still waiting out its 350 ms save debounce was lost when the
+// page was hidden first. Hiding the page now saves it at once. The debounce
+// timer here is trapped and never fires, as on a page that is closed.
+async function hiddenPageSave2508(t,{device}){
+ const {IDBFactory}=await import('fake-indexeddb');
+ const app=await loadApp(device?{indexedDBProvider:new IDBFactory()}:{}),{ctx,shim}=app,title='Renamed just before closing';
+ if(device)await fixtureDeadline(async wait=>{while(vm.runInContext('automaticCloudFallbackBootCapturePending',ctx))await wait();},'device startup completes');
+ ctx.addTask('Original title');assert.equal(await ctx.persist(),true,'positive control: the task is saved');
+ const saved=async()=>device?(await ctx.window.ScannerDeviceStore.readHead())?.payload??'':shim.localStorage.getItem(SYNC_STORE_KEY)??'';
+ const schedule=ctx.setTimeout,cancel=ctx.clearTimeout,trapped=[];
+ ctx.setTimeout=(fn,delay,...args)=>{if(delay!==350)return schedule(fn,delay,...args);const token={debounce2508:true};trapped.push(token);return token;};
+ ctx.clearTimeout=token=>{if(!trapped.includes(token))cancel(token);};
+ t.after(()=>{ctx.setTimeout=schedule;ctx.clearTimeout=cancel;});
+ vm.runInContext('state.tasks[0].title='+JSON.stringify(title)+';commit();',ctx);
+ assert.ok(trapped.length>0,'positive control: the edit waits on its save debounce');
+ await flush();assert.equal((await saved()).includes(title),false,'positive control: the edit is not saved yet');
+ shim.document.hidden=true;shim.document.dispatchEvent({type:'visibilitychange'});shim.window.dispatchEvent({type:'pagehide'});
+ await fixtureDeadline(async wait=>{while(!(await saved()).includes(title))await wait(10);},'hiding the page saves the edit still waiting out its debounce',3000);
+}
+test('RISK hidden page saves (#2508): hiding the page saves an ordinary edit still waiting out its save debounce, in browser storage',{timeout:60000},t=>hiddenPageSave2508(t,{device:false}));
+test('RISK hidden page saves (#2508): hiding the page saves an ordinary edit still waiting out its save debounce, on the device store',{timeout:60000},t=>hiddenPageSave2508(t,{device:true}));
