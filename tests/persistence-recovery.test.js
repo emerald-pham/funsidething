@@ -22934,6 +22934,67 @@ test('RISK first sign-in with a no-account board: a cloud board whose history is
  assert.equal(JSON.stringify(here.ctx.state.decisionEvents),events,'the answers here are unchanged');
 });
 
+// #2504 specialist review B2: the join was saved before it was checked. A
+// board with no account that restored an old file of the account's tasks,
+// exported before any answer, then answered those same tasks here. The
+// account's cloud baseline already rates them, so what the answers here taught
+// them cannot be represented in it. The join rewrote this board's baseline to
+// name the account while its answers name none, and sync was then held on
+// every pull ("unrepresented-legacy-learning", then
+// "unprojectable-decision-evidence"), so neither this account nor an empty one
+// could take the board. The join is now decided on a copy and checked first:
+// here it is not made, and the board stays exactly as it was, held by the
+// released "decision-account-mismatch", as before #2504.
+test('RISK first sign-in with a no-account board: answers here on tasks the account’s cloud already rates change nothing on the board and keep the released hold',async t=>{
+ const ACCOUNT='e@example.com',h=makeSyncHarness({remote:null,rev:0,delayMs:1}),apps=[];
+ t.after(async()=>{for(const app of apps){app.shim.window.CloudSync&&(app.shim.window.CloudSync.user=null);vm.runInContext('clearCloudRetry();clearTimeout(cloudTimer);clearTimeout(saveTimer)',app.ctx);await app.dispose?.();}});
+ const control=app=>({dataset:{candidate:app.ctx.state.candidateId,benchmark:app.ctx.state.chain.at(-1)}});
+ const answer=(app,kind)=>{const c=control(app);assert.ok(c.dataset.candidate,'a candidate is offered');app.ctx.onAction(kind,c);return c.dataset.candidate;};
+ // Device A, signed in: 12 tasks, a board file exported before any answer.
+ const a=await loadApp({seed:2513,cloudSyncFactory:h.factory});apps.push(a);
+ await a.ctx.cloudPull();a.ctx.onAction('ok-quickstart',{});for(let i=0;i<12;i++)a.ctx.addTask('Account task '+i,false);
+ const file=a.ctx.currentBoardExportPayload(),exported=JSON.parse(file);
+ assert.equal(exported.decisionBaseline,undefined,'fixture: the file has no decision baseline');
+ assert.equal((exported.decisionEvents||[]).length,0,'fixture: the file has no answers');
+ // A then answers, so the account's cloud baseline rates those tasks.
+ a.ctx.onAction('start-scan',{dataset:{mode:'descending'}});answer(a,'no');answer(a,'yes');
+ a.ctx.cloudPushNow();await settleSavedViewPublication(a,h,'device A publishes its answers');
+ const rated=new Set(h.remoteState().decisionBaseline?.ratings.map(row=>row.taskId));
+ assert.ok(exported.tasks.every(task=>rated.has(task.id)),'fixture: the account\'s cloud baseline rates every task of the file');
+ // Device B, signed out, a board with no account: restores the file.
+ const {IDBFactory}=await import('fake-indexeddb'),backend=h.factory();
+ Object.assign(backend,{user:null,status:'signed-out',errorStage:null,errorCode:null});
+ const seed=syncState({tasks:[syncTask('b2-own-2513','Device B task')],updatedAt:Date.now()-HOUR});
+ const b=await loadBackupFileFixtureApp({seedStorage:{[SYNC_STORE_KEY]:JSON.stringify(seed)},indexedDBProvider:new IDBFactory(),deviceDbName:'b2-first-sign-in-2513-'+Date.now(),cloudSyncFactory:()=>backend});apps.push(b);
+ await prepareBackupFileFixtureSource(b);
+ assert.equal(await pasteIntoRestore2247(b,file),true,'Restore previews the file: '+b.shim.document.getElementById('toast').textContent);
+ assert.equal(await b.ctx.onAction('confirm-file-restore',{}),true,'Restore applies it: '+b.shim.document.getElementById('toast').textContent);
+ assert.equal(b.ctx.state.syncAccount??null,null,'the restored board still has no account');
+ // B answers five times on those tasks, then signs in to the same account.
+ b.ctx.onAction('start-scan',{dataset:{mode:'descending'}});
+ for(const kind of ['yes','no','yes','no','yes'])answer(b,kind);
+ const answered=b.ctx.state.decisionEvents.filter(row=>row.kind!=='current-choice');
+ assert.ok(answered.length>=5&&answered.every(row=>row.account===null),'five answers here, made with no account');
+ assert.ok(answered.some(row=>[row.winnerId,row.loserId,row.candidateId,row.benchmarkId,row.taskId].some(id=>rated.has(id))),'fixture: the answers here touch tasks the cloud baseline rates');
+ assert.equal(b.ctx.state.decisionBaseline?.account??null,null,'fixture: the baseline here names no account');
+ assert.equal(await b.ctx.persist(),true,'the answers are saved on the device');
+ const before=JSON.stringify(b.ctx.state),cloudBefore=h.doc.payload,cloudRev=h.doc.rev;
+ const kindsBefore=(await b.ctx.window.ScannerDeviceStore.listBackups()).filter(row=>row.kind==='before-decision-inheritance').length;
+ backend.user=ACCOUNT;backend.status='ok';
+ for(const pull of ['first','later']){
+  await b.ctx.cloudPull();b.ctx.cloudPushNow();await syncSettle(40);
+  const state=b.ctx.state,saved=JSON.parse((await b.ctx.window.ScannerDeviceStore.readHead()).payload);
+  assert.equal(state.decisionBaseline?.account??null,null,'the '+pull+' pull leaves the baseline here naming no account, as its answers do');
+  assert.equal(saved.decisionBaseline?.account??null,null,'the board saved on the device after the '+pull+' pull has a baseline that names no account');
+  assert.equal(backend.errorCode,'decision-account-mismatch','the '+pull+' pull keeps the released hold: '+backend.errorCode);
+  assert.equal(JSON.stringify(state),before,'the board here is unchanged after the '+pull+' pull');
+  assert.equal(h.doc.payload,cloudBefore,'the account\'s cloud is unchanged after the '+pull+' pull');
+  assert.equal(h.doc.rev,cloudRev,'the account\'s cloud revision is unchanged after the '+pull+' pull');
+ }
+ assert.equal((await b.ctx.window.ScannerDeviceStore.listBackups()).filter(row=>row.kind==='before-decision-inheritance').length,kindsBefore,'no join was prepared: nothing was saved for one');
+ assert.equal(vm.runInContext('decisionEvidenceIssue(state,null)',b.ctx),null,'the board can still be taken into an empty account');
+});
+
 // #2504: Help says what a first sign-in does with a board that has no account
 // when the account's cloud already holds a board, as the tests above exercise,
 // and the December 17 notes say the hold is gone.
@@ -22943,8 +23004,14 @@ test('RISK first sign-in with a no-account board: Help and the notes say the ans
  assert.match(answer,/tasks from both are kept/,'Help says both boards\' tasks are kept');
  assert.match(answer,/the account’s cloud copy keeps its current scan/,'Help says the cloud copy wins the scan');
  assert.match(answer,/A board that still holds another account’s answers isn’t synced, and nothing is changed\./,'Help gives the limit');
+ // #2504 review B2: the case the test "answers here on tasks the account’s
+ // cloud already rates ..." exercises: no join, the board and the cloud
+ // unchanged, sync held.
+ assert.match(answer,/The same goes for a board whose answers here changed the ranking of tasks the account’s cloud board already ranks, as after restoring a file from that account: it isn’t synced, and nothing is changed\./,'Help gives the limit for tasks the cloud already ranks');
  assert.ok(answer.split(/\s+/).length<=130,'the answer stays within the 130-word limit');
  const current=html.match(/<template id="appChangelogCurrent">([\s\S]*?)<\/template>/)?.[1]||'';
  const day=current.match(/<h3>December 17, 2026<\/h3><ul>([\s\S]*?)<\/ul>/)?.[1]||'';
  assert.match(day,/<li>Signing in from a board with no account that has answers of its own, to an account whose cloud already holds a board, no longer holds sync\./,'the notes name the fix');
+ const bullet=day.match(/<li>Signing in from a board with no account[^<]*<\/li>/)?.[0]||'';
+ assert.match(bullet,/Sync is still held, with nothing changed, when answers made on this device changed the ranking of tasks the cloud board already ranks, as after restoring a file from that account\.<\/li>$/,'the notes give the limit for tasks the cloud already ranks');
 });
