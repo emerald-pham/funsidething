@@ -22824,10 +22824,10 @@ test('RISK hidden page saves (#2508): hiding a page with no edit waiting asks fo
  ctx.addTask('Saved task');assert.equal(await ctx.persist(),true,'positive control: the task is saved');
  await fixtureDeadline(async wait=>{while(vm.runInContext('saveTimer!==null||deviceSaveLane.busy()',ctx))await wait(10);},'the Add’s own debounced save settles',3000);
  assert.equal(vm.runInContext('saveTimer',ctx),null,'positive control: no save is waiting');
- vm.runInContext('globalThis.requests2508=0;const request2508=deviceSaveLane.request;deviceSaveLane.request=(...args)=>{globalThis.requests2508++;return request2508.apply(deviceSaveLane,args);};',ctx);
+ const before=vm.runInContext('deviceSaveLane.requests()',ctx);
  shim.document.hidden=true;shim.document.dispatchEvent({type:'visibilitychange'});shim.window.dispatchEvent({type:'pagehide'});
  await flush();
- assert.equal(vm.runInContext('globalThis.requests2508',ctx),0,'hiding the page asks for no device save');
+ assert.equal(vm.runInContext('deviceSaveLane.requests()',ctx),before,'hiding the page asks for no device save');
 });
 
 // #2511: in browser storage, a protected head copy the app cannot read was
