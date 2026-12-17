@@ -22483,3 +22483,22 @@ async function hiddenPageSave2508(t,{device}){
 }
 test('RISK hidden page saves (#2508): hiding the page saves an ordinary edit still waiting out its save debounce, in browser storage',{timeout:60000},t=>hiddenPageSave2508(t,{device:false}));
 test('RISK hidden page saves (#2508): hiding the page saves an ordinary edit still waiting out its save debounce, on the device store',{timeout:60000},t=>hiddenPageSave2508(t,{device:true}));
+
+// #2511: in browser storage, a protected head copy the app cannot read was
+// ignored when the board opened, then refused every save as if another tab
+// had changed the board: no save issue, nothing retried, the wrong reason.
+// Its bytes stay for recovery; the save reports a held device-save issue.
+test('RISK unreadable browser head (#2511): an edit over a protected head copy that cannot be read reports a held save issue, keeps those bytes and does not blame another tab',{timeout:60000},async()=>{
+ for(const unreadable of ['not json','{"tasks":5}']){
+  const board=syncState({tasks:[syncTask('kept-2511','Kept task')],syncDirty:false}),raw=JSON.stringify(board);
+  const {ctx,shim}=await loadApp({seedStorage:{[SYNC_STORE_KEY]:raw,[LOCAL_HEAD_KEY]:unreadable}});
+  assert.equal(ctx.state.tasks.some(task=>task.id==='kept-2511'),true,'positive control: the readable board opens ('+unreadable+')');
+  vm.runInContext("state.tasks[0].title='Edited over an unreadable head';commit();",ctx);
+  assert.equal(await ctx.persist(),false,'the edit is not saved over the unreadable head copy ('+unreadable+')');
+  assert.equal(shim.localStorage.getItem(LOCAL_HEAD_KEY),unreadable,'the unreadable bytes stay for recovery ('+unreadable+')');
+  const message=shim.document.getElementById('toast').textContent;
+  assert.doesNotMatch(message,/Another tab changed/,'the message does not blame another tab ('+unreadable+')');
+  assert.match(message,/Couldn't save this edit on this device \(device-save:/,'the message names a device save issue ('+unreadable+')');
+  assert.ok(vm.runInContext('lastDeviceSaveIssue',ctx),'the save issue is recorded for Settings and retry ('+unreadable+')');
+ }
+});
