@@ -19,7 +19,7 @@
   // #2436 review S1: the board's device-only keys (the app's
   // DEVICE_LOCAL_KEYS), the only values an acknowledgement row may set: an
   // acknowledgement changes the board's bookkeeping and nothing else of it.
-  const ACKNOWLEDGEMENT_VALUE_KEYS=new Set(["syncRev","syncAccount","syncIdentity","lastCloudServerAt","syncDirty","protectedBackupIds","decisionBase","syncRecords","deviceRemovedTaskIds"]);
+  const ACKNOWLEDGEMENT_VALUE_KEYS=new Set(["syncRev","syncAccount","syncIdentity","lastCloudServerAt","syncDirty","protectedBackupIds","decisionBase","syncRecords"]);
   const RECOVERY_TRIM_KEPT_PREFIXES=Object.freeze(["unreadable-generation-record:","device-recovery-original:","device-recovery-file:","cloud-generation-recovery:","cloud-generation-recovery-summary:"]);
   // #2281 review: a recovery archive's summary. Archives are kept forever and
   // never replaced, and the previous release copied every earlier prepared
