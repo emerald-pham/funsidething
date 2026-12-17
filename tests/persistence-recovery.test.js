@@ -2638,6 +2638,117 @@ test('RISK BACKUP FILE RESTORE: signed out, a restore on a board that belongs to
  assert.deepEqual(['b-1-2502','t-new-2502'].filter(id=>!h.remoteState().tasks.some(task=>task.id===id)),[],'the account cloud keeps both tasks, the other device one included');
  assert.deepEqual(['b-1-2502','t-new-2502'].filter(id=>!target.ctx.state.tasks.some(task=>task.id===id)),[],'and so does this device');
 });
+// #2506: Undo of a restore puts back the board from before. It recorded every
+// task missing from that board as deleted, a task another device added that a
+// later pull brought here included, so the push after Undo deleted that task
+// from the account cloud and from every device. Undo now records deletions only
+// for tasks the restore left on the board; a task that arrived later is kept.
+async function signedInAccountBoard2506(t,name,h,ACCOUNT){
+ const {IDBFactory}=await import('fake-indexeddb');
+ const board=syncState({tasks:[syncTask('b-1-2506','Board task')],syncAccount:ACCOUNT,syncRev:6,syncDirty:false});
+ const cloudSyncFactory=()=>{const backend=h.factory();backend.user=ACCOUNT;
+  backend.recoveryIdentity=()=>backend.user===ACCOUNT?'fixture-identity:'+ACCOUNT:null;
+  backend.recoveryEvidence=async()=>({identity:backend.recoveryIdentity(),epoch:1,pending:false});return backend;};
+ const app=await loadBackupFileFixtureApp({seedStorage:{[SYNC_STORE_KEY]:JSON.stringify(board),[LOCAL_HEAD_KEY]:JSON.stringify(board)},indexedDBProvider:new IDBFactory(),deviceDbName:name+'-'+Date.now(),deviceOpenTimeoutMs:30000,cloudSyncFactory});
+ t.after(async()=>{try{app.ctx.window.CloudSync.user=null;app.ctx.suspendCloudSync();}catch{}await app.dispose();});
+ return app;
+}
+test('RISK BACKUP FILE RESTORE: signed in, Undo of a restore keeps a task another device added that a later pull brought, on this board, in the cloud and on that device',async t=>{
+ const ACCOUNT='owner@example.test';
+ const remote=syncState({tasks:[syncTask('b-1-2506','Board task')]});
+ const h=makeSyncHarness({remote,rev:6,delayMs:1});
+ const target=await signedInAccountBoard2506(t,'signed-in-undo-later-pull-2506',h,ACCOUNT);
+ await prepareBackupFileFixtureSource(target,h);
+ const incoming=JSON.parse(target.ctx.currentBoardExportPayload());incoming.tasks.push({...syncTask('f-1-2506','From the file'),createdAt:2});
+ assert.equal(await pasteIntoRestore2247(target,JSON.stringify(incoming)),true,'Restore previews the board: '+target.shim.document.getElementById('toast').textContent);
+ assert.equal(await target.ctx.onAction('confirm-file-restore',{}),true,'Restore applies it: '+target.shim.document.getElementById('toast').textContent);
+ await settleSavedViewPublication(target,h,'the restore');
+ assert.ok(h.remoteState().tasks.some(task=>task.id==='f-1-2506'),'fixture: the restore reached the cloud');
+ // Another device adds a task; this device's next read brings it here.
+ const other=h.remoteState();other.tasks.push({...syncTask('t-new-2506','Added on another device'),createdAt:Date.now()});h.writeBehindBack(other);
+ const otherDevice=JSON.parse(JSON.stringify(other));
+ await target.ctx.cloudPull();await syncSettle(30);
+ assert.ok(target.ctx.state.tasks.some(task=>task.id==='t-new-2506'),'fixture: the pull brought the other device task here');
+ assert.equal(await target.ctx.onAction('undo',{}),true,'Undo undoes the restore: '+target.shim.document.getElementById('toast').textContent);
+ assert.equal(target.ctx.state.tasks.some(task=>task.id==='f-1-2506'),false,'Undo takes away the task the restore brought');
+ await target.ctx.cloudPushNow();await settleSavedViewPublication(target,h,'the Undo');
+ const cloud=h.remoteState();
+ assert.equal(cloud.tasks.some(task=>task.id==='f-1-2506'),false,'the cloud no longer has the restored task');
+ assert.deepEqual(['b-1-2506','t-new-2506'].filter(id=>!target.ctx.state.tasks.some(task=>task.id===id)),[],'this board keeps its task and the other device task');
+ assert.deepEqual(['b-1-2506','t-new-2506'].filter(id=>!cloud.tasks.some(task=>task.id===id)),[],'the cloud keeps both');
+ assert.equal(cloud.deletedTaskIds?.['t-new-2506'],undefined,'the cloud holds no deletion of the other device task');
+ // The device that added the task reads the cloud and keeps it.
+ const {IDBFactory}=await import('fake-indexeddb');
+ const peerBoard={...otherDevice,syncAccount:ACCOUNT,syncRev:h.doc.rev-1,syncDirty:false};
+ const peer=await loadApp({seedStorage:{[SYNC_STORE_KEY]:JSON.stringify(peerBoard),[LOCAL_HEAD_KEY]:JSON.stringify(peerBoard)},indexedDBProvider:new IDBFactory(),deviceDbName:'signed-in-undo-later-pull-peer-2506-'+Date.now(),cloudSyncFactory:()=>{const backend=h.factory();backend.user=ACCOUNT;return backend;}});
+ t.after(async()=>{try{peer.ctx.window.CloudSync.user=null;peer.ctx.suspendCloudSync();}catch{}await peer.dispose();});
+ await peer.ctx.cloudPull();await syncSettle(30);
+ assert.ok(peer.ctx.state.tasks.some(task=>task.id==='t-new-2506'),'the device that added it keeps it');
+});
+// #2506, at a first sign-in: a board with no account restores a board file
+// with no account that holds a task an account's cloud also holds (another
+// device added it there), and Undo puts back the board from before. Undo
+// recorded that task deleted, and the first sign-in to that account then
+// deleted it from the account's cloud and from every device. Nothing on a board
+// with no account has reached a cloud, so Undo there takes away the restored
+// tasks without recording them deleted, and the account keeps its task.
+test('RISK BACKUP FILE RESTORE: signed out, Undo of a restore on a board with no account and then the first sign-in keep a task the account cloud holds, on this board, in the cloud and on another device',async t=>{
+ const {IDBFactory}=await import('fake-indexeddb'),ACCOUNT='owner@example.test';
+ const remote=syncState({tasks:[{...syncTask('c-1-2506','Added on another device'),createdAt:3}]});
+ const h=makeSyncHarness({remote,rev:4,delayMs:1}),backend=Object.assign(h.factory(),{user:null,status:'signed-out',errorStage:null,errorCode:null});
+ const board=syncState({tasks:[syncTask('g-1-2506','Board task')]});
+ const target=await loadBackupFileFixtureApp({seedStorage:{[SYNC_STORE_KEY]:JSON.stringify(board)},indexedDBProvider:new IDBFactory(),deviceDbName:'guest-undo-first-sign-in-2506-'+Date.now(),deviceOpenTimeoutMs:30000,cloudSyncFactory:()=>backend});
+ t.after(async()=>{try{target.ctx.window.CloudSync.user=null;target.ctx.suspendCloudSync();}catch{}await target.dispose();});
+ await prepareBackupFileFixtureSource(target);
+ assert.equal(target.ctx.state.syncAccount??null,null,'fixture: the board has no account');
+ const incoming=JSON.parse(target.ctx.currentBoardExportPayload());
+ incoming.tasks.push({...syncTask('f-1-2506','Only in the file'),createdAt:2},{...syncTask('c-1-2506','Added on another device'),createdAt:3});
+ assert.equal(incoming.syncAccount,undefined,'fixture: the restored board has no account');
+ assert.equal(await pasteIntoRestore2247(target,JSON.stringify(incoming)),true,'Restore previews the board: '+target.shim.document.getElementById('toast').textContent);
+ assert.equal(await target.ctx.onAction('confirm-file-restore',{}),true,'Restore applies it: '+target.shim.document.getElementById('toast').textContent);
+ assert.equal(await target.ctx.onAction('undo',{}),true,'Undo undoes the restore: '+target.shim.document.getElementById('toast').textContent);
+ assert.deepEqual(target.ctx.state.tasks.map(task=>task.id),['g-1-2506'],'Undo puts back the board from before');
+ assert.deepEqual(h.calls,[],'fixture: nothing is read from or sent to the cloud while signed out');
+ backend.user=ACCOUNT;backend.status='ok';await target.ctx.cloudPull();await syncSettle(30);
+ assert.equal(h.calls[0],'pull','the sign-in reads the cloud first');
+ assert.equal(target.ctx.state.syncAccount,ACCOUNT,'fixture: the board takes the account');
+ await target.ctx.cloudPushNow();await settleSavedViewPublication(target,h,'the first sign-in');
+ const cloud=h.remoteState();
+ assert.deepEqual(['g-1-2506','c-1-2506'].filter(id=>!target.ctx.state.tasks.some(task=>task.id===id)),[],'this board keeps its task and the account cloud task');
+ assert.deepEqual(['g-1-2506','c-1-2506'].filter(id=>!cloud.tasks.some(task=>task.id===id)),[],'the cloud keeps both');
+ assert.equal(cloud.deletedTaskIds?.['c-1-2506'],undefined,'the cloud holds no deletion of the account cloud task');
+ assert.equal(target.ctx.state.tasks.some(task=>task.id==='f-1-2506'),false,'the task only the file had stays undone');
+ // The device that added that task reads the cloud and keeps it.
+ const peerBoard={...remote,syncAccount:ACCOUNT,syncRev:4,syncDirty:false};
+ const peer=await loadApp({seedStorage:{[SYNC_STORE_KEY]:JSON.stringify(peerBoard),[LOCAL_HEAD_KEY]:JSON.stringify(peerBoard)},indexedDBProvider:new IDBFactory(),deviceDbName:'guest-undo-first-sign-in-peer-2506-'+Date.now(),cloudSyncFactory:()=>{const peerBackend=h.factory();peerBackend.user=ACCOUNT;return peerBackend;}});
+ t.after(async()=>{try{peer.ctx.window.CloudSync.user=null;peer.ctx.suspendCloudSync();}catch{}await peer.dispose();});
+ await peer.ctx.cloudPull();await syncSettle(30);
+ assert.ok(peer.ctx.state.tasks.some(task=>task.id==='c-1-2506'),'the device that added it keeps it');
+});
+// #2506: a task deleted on a board with no account stays deleted when a
+// restore brings it back and Undo takes the restore away. Without the restore
+// and Undo, the first sign-in deletes it from the account; so it does with
+// them, as Undo puts back the board from before, its deletion included.
+test('RISK BACKUP FILE RESTORE: signed out, a task deleted on a board with no account stays deleted after a restore brings it back and Undo, and the first sign-in deletes it from the account cloud',async t=>{
+ const {IDBFactory}=await import('fake-indexeddb'),ACCOUNT='owner@example.test';
+ const remote=syncState({tasks:[{...syncTask('d-1-2506','Deleted on this board'),createdAt:3}]});
+ const h=makeSyncHarness({remote,rev:4,delayMs:1}),backend=Object.assign(h.factory(),{user:null,status:'signed-out',errorStage:null,errorCode:null});
+ const board=syncState({tasks:[syncTask('g-1-2506','Board task'),{...syncTask('d-1-2506','Deleted on this board'),createdAt:3}]});
+ const target=await loadBackupFileFixtureApp({seedStorage:{[SYNC_STORE_KEY]:JSON.stringify(board)},indexedDBProvider:new IDBFactory(),deviceDbName:'guest-undo-deleted-2506-'+Date.now(),deviceOpenTimeoutMs:30000,cloudSyncFactory:()=>backend});
+ t.after(async()=>{try{target.ctx.window.CloudSync.user=null;target.ctx.suspendCloudSync();}catch{}await target.dispose();});
+ const file=JSON.parse(target.ctx.currentBoardExportPayload());
+ target.ctx.deleteTask('d-1-2506');await prepareBackupFileFixtureSource(target);
+ assert.equal(target.ctx.state.deletedTaskIds['d-1-2506'],true,'fixture: the task is deleted on this board');
+ assert.equal(await pasteIntoRestore2247(target,JSON.stringify(file)),true,'Restore previews the board: '+target.shim.document.getElementById('toast').textContent);
+ assert.equal(await target.ctx.onAction('confirm-file-restore',{}),true,'Restore applies it: '+target.shim.document.getElementById('toast').textContent);
+ assert.ok(target.ctx.state.tasks.some(task=>task.id==='d-1-2506'),'fixture: the restore brings the task back');
+ assert.equal(await target.ctx.onAction('undo',{}),true,'Undo undoes the restore: '+target.shim.document.getElementById('toast').textContent);
+ assert.deepEqual(target.ctx.state.tasks.map(task=>task.id),['g-1-2506'],'Undo puts back the board from before');
+ backend.user=ACCOUNT;backend.status='ok';await target.ctx.cloudPull();await syncSettle(30);
+ await target.ctx.cloudPushNow();await settleSavedViewPublication(target,h,'the first sign-in');
+ assert.equal(target.ctx.state.tasks.some(task=>task.id==='d-1-2506'),false,'the deleted task stays deleted on this board');
+ assert.equal(h.remoteState().tasks.some(task=>task.id==='d-1-2506'),false,'and the first sign-in deletes it from the account cloud');
+});
 test('RISK BACKUP FILE RESTORE: signed in to its account, a large board file restores with its tasks, decisions, History order, deletion and clear records and decision baseline',async t=>{
  const {IDBFactory}=await import('fake-indexeddb'),{ACCOUNT,file,exported}=await signedInLargeBoardFile2247();
  const at=Date.now(),initial=syncState({contexts:[{id:'home',name:'Home',active:true}],tasks:[{...syncTask('signed-in-target-2247','Signed-in board before restore'),ctx:['home']}],listOpen:true,seenQuickStart:true,syncAccount:ACCOUNT,syncRev:4,syncDirty:false});
