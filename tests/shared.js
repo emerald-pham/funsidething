@@ -2006,6 +2006,8 @@ async function invisibleSavedViewBrowser(theme='light',delayAppearanceAsset=fals
  }
  const startup=await page.evaluate(async({brokenDeviceBoard,retainAppearance,topOfPage,seedPriorRecoveryAppearance,theme})=>{
   window.scrollTo(0,topOfPage?0:220);window.dispatchEvent(new Event('pagehide'));
+  // #2508: hiding the page starts any debounced save at once; a reopened page sees the board only after it settles.
+  for(const until=Date.now()+5000;(saveTimer!==null||deviceSaveLane.busy()||deviceSavesInFlight.size||deviceHeadCommitsInFlight.size)&&Date.now()<until;)await new Promise(resolve=>setTimeout(resolve,10));
   let brokenPayload=null;
   if(brokenDeviceBoard){
    brokenPayload='{broken durable device board';

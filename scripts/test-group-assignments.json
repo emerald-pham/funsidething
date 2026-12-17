@@ -859,6 +859,11 @@
       "root": "RISK BACKWARD COMPATIBILITY: change records keep the supported floor and the release base syncing by full copies in both deployment orders, an older full copy never drops a record, and rules without records fall back with no error",
       "environment": "FIRESTORE_EMULATOR_HOST",
       "reason": "Env-gated Firestore emulator test: needs FIRESTORE_EMULATOR_HOST, which the CI test groups do not start; it runs in the Data safety backward compatibility gate (npm run test:compatibility)."
+    },
+    {
+      "root": "RISK Firestore rules: a change record whose reply was lost is not created again by its next send after a full copy included it, the cloud removed it and the counter moved on",
+      "environment": "FIRESTORE_EMULATOR_HOST",
+      "reason": "Env-gated Firestore rules test: needs the Firestore emulator (FIRESTORE_EMULATOR_HOST), which the CI test groups do not start; it runs in the Data safety rules gate (npm run test:rules)."
     }
   ],
   "processControls": [

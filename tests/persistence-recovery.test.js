@@ -28,6 +28,7 @@ import { openApp } from "./shared.js"; // #2378 app driver
 import { driveApp } from "./shared.js"; // #2458: the same driver for an app opened with loadApp
 import { syncSettled, outsideWork, settledTogether } from "./shared.js"; // #2378 app driver
 import { answersCaughtUp } from "./shared.js"; // #2407: History and ranks catch up after an answer shows
+import { decisionRecoveryApp146 } from "./shared.js"; // #2504: a board answered under another account
 import { rewriteGenerationFixture } from "./shared.js";
 import { createDeviceBudgetClock, expireDeviceBudget } from "./shared.js";
 import { pendingAutomaticDefault2194, declineButton2194, faithfulModalQuery2194 } from "./shared.js";
@@ -2638,6 +2639,77 @@ test('RISK BACKUP FILE RESTORE: signed out, a restore on a board that belongs to
  assert.deepEqual(['b-1-2502','t-new-2502'].filter(id=>!h.remoteState().tasks.some(task=>task.id===id)),[],'the account cloud keeps both tasks, the other device one included');
  assert.deepEqual(['b-1-2502','t-new-2502'].filter(id=>!target.ctx.state.tasks.some(task=>task.id===id)),[],'and so does this device');
 });
+// #2506: Undo of a restore puts back the board from before. It recorded every
+// task missing from that board as deleted, a task another device added that a
+// later pull brought here included, so the push after Undo deleted that task
+// from the account cloud and from every device. Undo now records deletions only
+// for tasks the restore left on the board; a task that arrived later is kept.
+async function signedInAccountBoard2506(t,name,h,ACCOUNT){
+ const {IDBFactory}=await import('fake-indexeddb');
+ const board=syncState({tasks:[syncTask('b-1-2506','Board task')],syncAccount:ACCOUNT,syncRev:6,syncDirty:false});
+ const cloudSyncFactory=()=>{const backend=h.factory();backend.user=ACCOUNT;
+  backend.recoveryIdentity=()=>backend.user===ACCOUNT?'fixture-identity:'+ACCOUNT:null;
+  backend.recoveryEvidence=async()=>({identity:backend.recoveryIdentity(),epoch:1,pending:false});return backend;};
+ const app=await loadBackupFileFixtureApp({seedStorage:{[SYNC_STORE_KEY]:JSON.stringify(board),[LOCAL_HEAD_KEY]:JSON.stringify(board)},indexedDBProvider:new IDBFactory(),deviceDbName:name+'-'+Date.now(),deviceOpenTimeoutMs:30000,cloudSyncFactory});
+ t.after(async()=>{try{app.ctx.window.CloudSync.user=null;app.ctx.suspendCloudSync();}catch{}await app.dispose();});
+ return app;
+}
+test('RISK BACKUP FILE RESTORE: signed in, Undo of a restore keeps a task another device added that a later pull brought, on this board, in the cloud and on that device',async t=>{
+ const ACCOUNT='owner@example.test';
+ const remote=syncState({tasks:[syncTask('b-1-2506','Board task')]});
+ const h=makeSyncHarness({remote,rev:6,delayMs:1});
+ const target=await signedInAccountBoard2506(t,'signed-in-undo-later-pull-2506',h,ACCOUNT);
+ await prepareBackupFileFixtureSource(target,h);
+ const incoming=JSON.parse(target.ctx.currentBoardExportPayload());incoming.tasks.push({...syncTask('f-1-2506','From the file'),createdAt:2});
+ assert.equal(await pasteIntoRestore2247(target,JSON.stringify(incoming)),true,'Restore previews the board: '+target.shim.document.getElementById('toast').textContent);
+ assert.equal(await target.ctx.onAction('confirm-file-restore',{}),true,'Restore applies it: '+target.shim.document.getElementById('toast').textContent);
+ await settleSavedViewPublication(target,h,'the restore');
+ assert.ok(h.remoteState().tasks.some(task=>task.id==='f-1-2506'),'fixture: the restore reached the cloud');
+ // Another device adds a task; this device's next read brings it here.
+ const other=h.remoteState();other.tasks.push({...syncTask('t-new-2506','Added on another device'),createdAt:Date.now()});h.writeBehindBack(other);
+ const otherDevice=JSON.parse(JSON.stringify(other));
+ await target.ctx.cloudPull();await syncSettle(30);
+ assert.ok(target.ctx.state.tasks.some(task=>task.id==='t-new-2506'),'fixture: the pull brought the other device task here');
+ assert.equal(await target.ctx.onAction('undo',{}),true,'Undo undoes the restore: '+target.shim.document.getElementById('toast').textContent);
+ assert.equal(target.ctx.state.tasks.some(task=>task.id==='f-1-2506'),false,'Undo takes away the task the restore brought');
+ await target.ctx.cloudPushNow();await settleSavedViewPublication(target,h,'the Undo');
+ const cloud=h.remoteState();
+ assert.equal(cloud.tasks.some(task=>task.id==='f-1-2506'),false,'the cloud no longer has the restored task');
+ assert.deepEqual(['b-1-2506','t-new-2506'].filter(id=>!target.ctx.state.tasks.some(task=>task.id===id)),[],'this board keeps its task and the other device task');
+ assert.deepEqual(['b-1-2506','t-new-2506'].filter(id=>!cloud.tasks.some(task=>task.id===id)),[],'the cloud keeps both');
+ assert.equal(cloud.deletedTaskIds?.['t-new-2506'],undefined,'the cloud holds no deletion of the other device task');
+ // The device that added the task reads the cloud and keeps it.
+ const {IDBFactory}=await import('fake-indexeddb');
+ const peerBoard={...otherDevice,syncAccount:ACCOUNT,syncRev:h.doc.rev-1,syncDirty:false};
+ const peer=await loadApp({seedStorage:{[SYNC_STORE_KEY]:JSON.stringify(peerBoard),[LOCAL_HEAD_KEY]:JSON.stringify(peerBoard)},indexedDBProvider:new IDBFactory(),deviceDbName:'signed-in-undo-later-pull-peer-2506-'+Date.now(),cloudSyncFactory:()=>{const backend=h.factory();backend.user=ACCOUNT;return backend;}});
+ t.after(async()=>{try{peer.ctx.window.CloudSync.user=null;peer.ctx.suspendCloudSync();}catch{}await peer.dispose();});
+ await peer.ctx.cloudPull();await syncSettle(30);
+ assert.ok(peer.ctx.state.tasks.some(task=>task.id==='t-new-2506'),'the device that added it keeps it');
+});
+// #2506: a task deleted on a board with no account stays deleted when a
+// restore brings it back and Undo takes the restore away. Without the restore
+// and Undo, the first sign-in deletes it from the account; so it does with
+// them, as Undo puts back the board from before, its deletion included.
+test('RISK BACKUP FILE RESTORE: signed out, a task deleted on a board with no account stays deleted after a restore brings it back and Undo, and the first sign-in deletes it from the account cloud',async t=>{
+ const {IDBFactory}=await import('fake-indexeddb'),ACCOUNT='owner@example.test';
+ const remote=syncState({tasks:[{...syncTask('d-1-2506','Deleted on this board'),createdAt:3}]});
+ const h=makeSyncHarness({remote,rev:4,delayMs:1}),backend=Object.assign(h.factory(),{user:null,status:'signed-out',errorStage:null,errorCode:null});
+ const board=syncState({tasks:[syncTask('g-1-2506','Board task'),{...syncTask('d-1-2506','Deleted on this board'),createdAt:3}]});
+ const target=await loadBackupFileFixtureApp({seedStorage:{[SYNC_STORE_KEY]:JSON.stringify(board)},indexedDBProvider:new IDBFactory(),deviceDbName:'guest-undo-deleted-2506-'+Date.now(),deviceOpenTimeoutMs:30000,cloudSyncFactory:()=>backend});
+ t.after(async()=>{try{target.ctx.window.CloudSync.user=null;target.ctx.suspendCloudSync();}catch{}await target.dispose();});
+ const file=JSON.parse(target.ctx.currentBoardExportPayload());
+ target.ctx.deleteTask('d-1-2506');await prepareBackupFileFixtureSource(target);
+ assert.equal(target.ctx.state.deletedTaskIds['d-1-2506'],true,'fixture: the task is deleted on this board');
+ assert.equal(await pasteIntoRestore2247(target,JSON.stringify(file)),true,'Restore previews the board: '+target.shim.document.getElementById('toast').textContent);
+ assert.equal(await target.ctx.onAction('confirm-file-restore',{}),true,'Restore applies it: '+target.shim.document.getElementById('toast').textContent);
+ assert.ok(target.ctx.state.tasks.some(task=>task.id==='d-1-2506'),'fixture: the restore brings the task back');
+ assert.equal(await target.ctx.onAction('undo',{}),true,'Undo undoes the restore: '+target.shim.document.getElementById('toast').textContent);
+ assert.deepEqual(target.ctx.state.tasks.map(task=>task.id),['g-1-2506'],'Undo puts back the board from before');
+ backend.user=ACCOUNT;backend.status='ok';await target.ctx.cloudPull();await syncSettle(30);
+ await target.ctx.cloudPushNow();await settleSavedViewPublication(target,h,'the first sign-in');
+ assert.equal(target.ctx.state.tasks.some(task=>task.id==='d-1-2506'),false,'the deleted task stays deleted on this board');
+ assert.equal(h.remoteState().tasks.some(task=>task.id==='d-1-2506'),false,'and the first sign-in deletes it from the account cloud');
+});
 test('RISK BACKUP FILE RESTORE: signed in to its account, a large board file restores with its tasks, decisions, History order, deletion and clear records and decision baseline',async t=>{
  const {IDBFactory}=await import('fake-indexeddb'),{ACCOUNT,file,exported}=await signedInLargeBoardFile2247();
  const at=Date.now(),initial=syncState({contexts:[{id:'home',name:'Home',active:true}],tasks:[{...syncTask('signed-in-target-2247','Signed-in board before restore'),ctx:['home']}],listOpen:true,seenQuickStart:true,syncAccount:ACCOUNT,syncRev:4,syncDirty:false});
@@ -4603,6 +4675,9 @@ test('RISK saved view broken-board status: configured cloud changes remain visib
      cloud:{configured:window.CloudSync?.configured,ready:window.CloudSync?.ready,status:window.CloudSync?.status,events:window.__cloudsyncEvents},
      theme:document.documentElement.dataset.theme,colorScheme:getComputedStyle(document.documentElement).colorScheme,paint:{rootBackground:getComputedStyle(document.documentElement).backgroundColor,bodyBackground:getComputedStyle(document.body).backgroundColor,bodyColor:getComputedStyle(document.body).color,panelBackground:panel?getComputedStyle(panel).backgroundColor:null,panelColor:panel?getComputedStyle(panel).color:null},viewport:{width:innerWidth,height:innerHeight}};
    });
+   // The scenery script sets the scene tint the panels mix in once its spawn rates load, independent of
+   // cloud status; the paint baseline is taken after that so a later difference can only come from the status change.
+   await view.page.waitForFunction(()=>document.documentElement.style.getPropertyValue('--scene-tint')!=='',null,{timeout:10000});
    const naturalOpening=await snapshot();
    if(process.env.SAVED_VIEW_ARTIFACT_DIR)await capture('natural-syncing');
    await view.page.addStyleTag({content:'.syncbtn{font-size:18px!important}.topbtns [data-act="settings"],.topbtns .ghost:last-child{font-size:19.5px!important}'});
@@ -17973,6 +18048,144 @@ test('RISK change records: a server-only repair of a damaged full copy publishes
  assert.equal(Object.hasOwn(repaired,'includedSeq'),false,'the repaired copy names no change records');
 });
 
+// #2509: a copy that names no change records (the repair above, a recovery's
+// publication, a file Restore) follows records the cloud already removed, so
+// the first record it keeps is numbered past 1. A device that applies the
+// records after it, in order, holds them all: its next full copy names them
+// and the cloud removes them, or every read applies them again for good. The
+// copy naming none is published here by the backend call a file Restore makes
+// (fileRestoreCloudWrite: push with no includedSeq), from a third device.
+test('RISK change records: after a copy that names no change records, such as a file Restore, the next full copy names the records its device holds and the cloud removes them',{timeout:240000},async t=>{
+ const {phone,laptop,docs}=await twoOpenDevices2417(t,answeringBoard2408({tasks:20,padBytes:0}));
+ const records=()=>cloudRecords2417(docs).map(row=>row.seq);
+ const first=phone.tap('no');
+ await until2417(()=>laptop.ctx.state.considered?.[first]==='no','positive control: the laptop applies the first answer');
+ await settledTogether([phone,laptop],[],{within:60000});
+ assert.equal(docs.get('users/owner').includedSeq,1,'positive control: a full copy names the first record');
+ await until2417(()=>records().length===0,'positive control: and the cloud removes it');
+ const restorer=await loadCloudBackendV2({sharedDocs:docs,timeoutMs:5000});t.after(()=>restorer.CS.suspend());
+ const read=await restorer.CS.pull();
+ const restored=await restorer.CS.push(read.payload,Date.now(),read.rev);
+ assert.equal(restored?.ok,true,'positive control: the restored copy publishes: '+JSON.stringify(restored));
+ assert.equal(Object.hasOwn(docs.get('users/owner'),'includedSeq'),false,'positive control: the restored copy names no change records');
+ // Each device's live listener reports the restored copy, as Firestore does.
+ for(const device of [phone,laptop]){
+  const root=device.backend.subscriptions.find(entry=>entry.active&&entry.reference.path==='users/owner');
+  assert.ok(root,'positive control: the device listens to the cloud copy');
+  device.backend.emitSnapshot(root,docs.get('users/owner'));
+ }
+ await until2417(()=>[phone,laptop].every(device=>device.ctx.state.syncRev===restored.rev),'positive control: both devices read the restored copy',60000);
+ await settledTogether([phone,laptop],[],{within:60000});
+ await new Promise(resolve=>setTimeout(resolve,300));
+ const second=phone.tap('no');
+ assert.equal(phone.ctx.state.considered?.[second],'no','positive control: the phone takes the second answer');
+ await until2417(()=>records().includes(2),'positive control: the second answer went up as record 2: '+JSON.stringify(records()));
+ await until2417(()=>laptop.ctx.state.considered?.[second]==='no','positive control: the laptop applies the second answer');
+ await settledTogether([phone,laptop],[],{within:60000});
+ const published=docs.get('users/owner');
+ assert.ok(published.rev>restored.rev,'positive control: a full copy landed after the restored one');
+ assert.equal(published.includedSeq,2,'the full copy names the record its device holds: '+JSON.stringify({includedSeq:published.includedSeq,records:records()}));
+ await until2417(()=>records().length===0,'and the cloud removes it: '+JSON.stringify(records()));
+ for(const device of [phone,laptop])assert.equal(device.ctx.state.considered?.[second],'no','each device keeps the answer');
+});
+
+// #2512: a record whose write committed but whose reply was lost is sent
+// again (after the next read, or after reopening). Once a full copy included
+// it and the cloud removed it, the resend found no record and created it again
+// under a new number, so every device applied the stale answer over whatever
+// the board had become since: here the board before the answer, which a
+// Restore on the other device had put back.
+test('RISK change records: a record whose reply was lost is not created again under a new number after a full copy included it and the cloud removed it, and its answer does not come back over a newer board',{timeout:240000},async t=>{
+ const {phone,laptop,docs}=await twoOpenDevices2417(t,answeringBoard2408({tasks:20,padBytes:0}));
+ // The board before the answer, kept as a file is.
+ const beforeAnswer=laptop.ctx.currentBoardExportPayload();
+ const recordRows=()=>[...docs].filter(([path])=>path.startsWith('users/owner/changeRecords/')).map(([path,row])=>({id:path.split('/').at(-1),seq:row.seq}));
+ // The record's transaction commits and its reply is lost, as a timeout or a
+ // dropped connection loses it.
+ let lostId=null;
+ phone.faults.afterTransaction=async rows=>{
+  if(lostId!==null)return;
+  const made=[...rows.keys()].find(path=>path.startsWith('users/owner/changeRecords/'));
+  if(made){lostId=made.split('/').at(-1);throw Object.assign(Error('Synthetic lost change record reply'),{code:'unavailable'});}
+ };
+ // Every later send waits until the cloud has removed the record and a newer board replaced the answer.
+ const gate=deferredSyncFixture(),append=phone.backend.CS.appendChangeRecord;let sends=0;t.after(()=>gate.resolve());
+ phone.backend.CS.appendChangeRecord=async record=>{if(sends++>0)await gate.promise;return append(record);};
+ const candidate=phone.tap('no');
+ assert.equal(phone.ctx.state.considered?.[candidate],'no','positive control: the phone takes the No');
+ await until2417(()=>lostId!==null,'positive control: the record committed and its reply was lost');
+ assert.deepEqual(recordRows(),[{id:lostId,seq:1}],'positive control: the cloud holds the record as number 1');
+ await until2417(()=>laptop.ctx.state.considered?.[candidate]==='no','positive control: the laptop applies the record');
+ await until2417(()=>docs.get('users/owner').includedSeq>=1&&recordRows().length===0,'positive control: a full copy includes the record and the cloud removes it: '+JSON.stringify(recordRows()),60000);
+ // Each device's live listener reports the newest cloud copy, as Firestore does.
+ const hear=device=>{
+  const root=device.backend.subscriptions.find(entry=>entry.active&&entry.reference.path==='users/owner');
+  assert.ok(root,'positive control: the device listens to the cloud copy');
+  device.backend.emitSnapshot(root,docs.get('users/owner'));
+ };
+ hear(phone);hear(laptop);
+ await until2417(()=>laptop.ctx.state.syncRev===docs.get('users/owner').rev&&phone.ctx.state.syncRev===docs.get('users/owner').rev,'positive control: both devices have read the full copy that includes it',60000);
+ await syncSettled(laptop.ctx,{within:60000});
+ // On the laptop, Restore puts back the board before the answer and publishes it.
+ const revisionBefore=docs.get('users/owner').rev;
+ assert.equal(await pasteIntoRestore2247(laptop,beforeAnswer),true,'positive control: Restore previews the board: '+laptop.shim.document.getElementById('toast').textContent);
+ assert.equal(await laptop.ctx.onAction('confirm-file-restore',{}),true,'positive control: Restore applies it: '+laptop.shim.document.getElementById('toast').textContent);
+ await until2417(()=>docs.get('users/owner').rev>revisionBefore,'positive control: the restored board publishes',60000);
+ const restored=docs.get('users/owner').rev;
+ hear(phone);
+ await until2417(()=>[phone,laptop].every(device=>device.ctx.state.syncRev>=restored),'positive control: both devices read the restored board',60000);
+ for(const [name,device] of [['phone',phone],['laptop',laptop]])
+  assert.notEqual(device.ctx.state.considered?.[candidate],'no','positive control: the '+name+'’s restored board does not hold the answer');
+ const writesBefore=phone.backend.docWrites.filter(write=>write.type==='set'&&write.path==='users/owner/changeRecords/'+lostId).length;
+ assert.equal(writesBefore,1,'positive control: the record was written once');
+ // The phone sends the record again.
+ gate.resolve();
+ await settledTogether([phone,laptop],[],{within:60000});
+ assert.ok(sends>=2,'positive control: the phone tried to send the record again: '+sends);
+ assert.equal(phone.backend.docWrites.filter(write=>write.type==='set'&&write.path==='users/owner/changeRecords/'+lostId).length,1,
+  'the record is not created again: '+JSON.stringify(recordRows()));
+ assert.deepEqual(recordRows().filter(row=>row.id===lostId),[],'the cloud holds no record of it under a new number');
+ for(const [name,device] of [['phone',phone],['laptop',laptop]])
+  assert.notEqual(device.ctx.state.considered?.[candidate],'no','the stale answer does not come back over the '+name+'’s newer board');
+ assert.notEqual((await cloudCopy2408(docs)).considered?.[candidate],'no','nor over the cloud copy');
+});
+// #2512: the same send after reopening, from the record's row on the device,
+// which the closed page never marked sent.
+test('RISK change records: a record whose reply was lost before the app closed is not created again after reopening, once a full copy included it and the cloud removed it',{timeout:240000},async t=>{
+ const docs=new Map();
+ const phone=await answeringDevice2408(t,{board:answeringBoard2408({tasks:20,padBytes:0}),docs,saveMs:0});
+ phone.ctx.onAction('start-scan',{dataset:{}});
+ await syncSettled(phone.ctx,{within:60000});
+ const laptop=await answeringDevice2408(t,{docs,storage:sharedScannerStorage(),saveMs:0,dropDatabase:true});
+ await settledTogether([phone,laptop],[],{within:60000});
+ await new Promise(resolve=>setTimeout(resolve,300));
+ const recordRows=()=>[...docs].filter(([path])=>path.startsWith('users/owner/changeRecords/')).map(([path,row])=>({id:path.split('/').at(-1),seq:row.seq}));
+ let lostId=null;
+ phone.faults.afterTransaction=async rows=>{
+  if(lostId!==null)return;
+  const made=[...rows.keys()].find(path=>path.startsWith('users/owner/changeRecords/'));
+  if(made){lostId=made.split('/').at(-1);throw Object.assign(Error('Synthetic lost change record reply'),{code:'unavailable'});}
+ };
+ // The phone's own full copy waits, so the phone closes with the answer sent only as that record.
+ holdFullCopy2417(t,phone);
+ const candidate=phone.tap('no');
+ await until2417(()=>lostId!==null,'positive control: the record committed and its reply was lost');
+ await until2417(()=>laptop.ctx.state.considered?.[candidate]==='no','positive control: the laptop applies the record');
+ const row=(await phone.ctx.window.ScannerDeviceStore.listChangeRecords(phone.backend.CS.recoveryIdentity())).find(entry=>entry.id===lostId);
+ assert.equal(row?.sentSeq,null,'positive control: the phone’s row of the record is not marked sent');
+ await phone.close();
+ // The laptop's next full copy includes the record, and the cloud removes it.
+ laptop.ctx.addTask('Added on the laptop after the answer');assert.equal(await laptop.ctx.persist(),true);
+ await until2417(()=>docs.get('users/owner').includedSeq>=1&&recordRows().length===0,'positive control: a full copy includes the record and the cloud removes it: '+JSON.stringify(recordRows()),60000);
+ const reopened=await answeringDevice2408(t,{docs,indexedDB:phone.indexedDB,dbName:phone.dbName,storage:phone.storage,saveMs:0,dropDatabase:true});
+ await settledTogether([reopened,laptop],[],{within:60000});
+ assert.equal(reopened.ctx.state.considered?.[candidate],'no','positive control: the reopened phone holds the answer');
+ assert.deepEqual(reopened.backend.docWrites.filter(write=>write.type==='set'&&write.path==='users/owner/changeRecords/'+lostId),[],
+  'the reopened phone does not create the record again: '+JSON.stringify(recordRows()));
+ assert.deepEqual(recordRows().filter(entry=>entry.id===lostId),[],'the cloud holds no record of it under a new number');
+ assert.equal((await cloudCopy2408(docs)).considered?.[candidate],'no','and the cloud copy holds the answer');
+});
+
 // #2417 specialist review B1: an answer that leaves the sender's board
 // unprojectable goes as no change record, as its full copy does not go; the
 // other device shows no error and keeps syncing. #2459: #2395's path here (a
@@ -22459,4 +22672,402 @@ test('RISK answer shows first (#2484): signed in on the large board, after ten Y
   assert.ok(yes.every(event=>(board.decisionEvents||[]).some(undo=>undo.kind==='undo'&&undo.targetEventIds.includes(event.id))),'with its Undo '+where);
  }
  assert.equal(cloud.rev,ctx.state.syncRev,'and this device is acknowledged at the cloud’s revision');
+});
+
+// #2508: a page closed, swiped away or evicted runs no more timers, so an
+// ordinary edit still waiting out its 350 ms save debounce was lost when the
+// page was hidden first. Hiding the page now saves it at once. The debounce
+// timer here is trapped and never fires, as on a page that is closed.
+async function hiddenPageSave2508(t,{device,events=['visibilitychange','pagehide']}){
+ const {IDBFactory}=await import('fake-indexeddb');
+ const app=await loadApp(device?{indexedDBProvider:new IDBFactory()}:{}),{ctx,shim}=app,title='Renamed just before closing';
+ if(device)await fixtureDeadline(async wait=>{while(vm.runInContext('automaticCloudFallbackBootCapturePending',ctx))await wait();},'device startup completes');
+ ctx.addTask('Original title');assert.equal(await ctx.persist(),true,'positive control: the task is saved');
+ const saved=async()=>device?(await ctx.window.ScannerDeviceStore.readHead())?.payload??'':shim.localStorage.getItem(SYNC_STORE_KEY)??'';
+ const schedule=ctx.setTimeout,cancel=ctx.clearTimeout,trapped=[];
+ ctx.setTimeout=(fn,delay,...args)=>{if(delay!==350)return schedule(fn,delay,...args);const token={debounce2508:true};trapped.push(token);return token;};
+ ctx.clearTimeout=token=>{if(!trapped.includes(token))cancel(token);};
+ t.after(()=>{ctx.setTimeout=schedule;ctx.clearTimeout=cancel;});
+ vm.runInContext('state.tasks[0].title='+JSON.stringify(title)+';commit();',ctx);
+ assert.ok(trapped.length>0,'positive control: the edit waits on its save debounce');
+ await flush();assert.equal((await saved()).includes(title),false,'positive control: the edit is not saved yet');
+ shim.document.hidden=true;
+ if(events.includes('visibilitychange'))shim.document.dispatchEvent({type:'visibilitychange'});
+ if(events.includes('pagehide'))shim.window.dispatchEvent({type:'pagehide'});
+ await fixtureDeadline(async wait=>{while(!(await saved()).includes(title))await wait(10);},'hiding the page ('+events.join(' and ')+') saves the edit still waiting out its debounce',3000);
+}
+test('RISK hidden page saves (#2508): hiding the page saves an ordinary edit still waiting out its save debounce, in browser storage',{timeout:60000},t=>hiddenPageSave2508(t,{device:false}));
+test('RISK hidden page saves (#2508): hiding the page saves an ordinary edit still waiting out its save debounce, on the device store',{timeout:60000},t=>hiddenPageSave2508(t,{device:true}));
+// #2508 review: browsers differ in which of the two events a closing page
+// gets (a swiped-away mobile tab may see only visibilitychange; a desktop tab
+// closed while shown only pagehide), so each alone must start the save.
+test('RISK hidden page saves (#2508): visibilitychange alone saves an edit still waiting out its save debounce',{timeout:60000},t=>hiddenPageSave2508(t,{device:false,events:['visibilitychange']}));
+test('RISK hidden page saves (#2508): pagehide alone saves an edit still waiting out its save debounce',{timeout:60000},t=>hiddenPageSave2508(t,{device:false,events:['pagehide']}));
+// #2508 review: with no edit waiting on the debounce, hiding the page asks
+// for no device save, so a page hidden and shown repeatedly does no extra work.
+test('RISK hidden page saves (#2508): hiding a page with no edit waiting asks for no device save',{timeout:60000},async()=>{
+ const {ctx,shim}=await loadApp();
+ ctx.addTask('Saved task');assert.equal(await ctx.persist(),true,'positive control: the task is saved');
+ await fixtureDeadline(async wait=>{while(vm.runInContext('saveTimer!==null||deviceSaveLane.busy()',ctx))await wait(10);},'the Add’s own debounced save settles',3000);
+ assert.equal(vm.runInContext('saveTimer',ctx),null,'positive control: no save is waiting');
+ const before=vm.runInContext('deviceSaveLane.requests()',ctx);
+ shim.document.hidden=true;shim.document.dispatchEvent({type:'visibilitychange'});shim.window.dispatchEvent({type:'pagehide'});
+ await flush();
+ assert.equal(vm.runInContext('deviceSaveLane.requests()',ctx),before,'hiding the page asks for no device save');
+});
+
+// #2511: in browser storage, a protected head copy the app cannot read was
+// ignored when the board opened, then refused every save as if another tab
+// had changed the board: no save issue, nothing retried, the wrong reason.
+// Its bytes stay for recovery; the save reports a held device-save issue.
+test('RISK unreadable browser head (#2511): an edit over a protected head copy that cannot be read reports a held save issue, keeps those bytes and does not blame another tab',{timeout:60000},async()=>{
+ for(const unreadable of ['not json','{"tasks":5}']){
+  const board=syncState({tasks:[syncTask('kept-2511','Kept task')],syncDirty:false}),raw=JSON.stringify(board);
+  const {ctx,shim}=await loadApp({seedStorage:{[SYNC_STORE_KEY]:raw,[LOCAL_HEAD_KEY]:unreadable}});
+  assert.equal(ctx.state.tasks.some(task=>task.id==='kept-2511'),true,'positive control: the readable board opens ('+unreadable+')');
+  vm.runInContext("state.tasks[0].title='Edited over an unreadable head';commit();",ctx);
+  assert.equal(await ctx.persist(),false,'the edit is not saved over the unreadable head copy ('+unreadable+')');
+  assert.equal(shim.localStorage.getItem(LOCAL_HEAD_KEY),unreadable,'the unreadable bytes stay for recovery ('+unreadable+')');
+  const message=shim.document.getElementById('toast').textContent;
+  assert.doesNotMatch(message,/Another tab changed/,'the message does not blame another tab ('+unreadable+')');
+  assert.match(message,/Couldn't save this edit on this device \(device-save:/,'the message names a device save issue ('+unreadable+')');
+  assert.ok(vm.runInContext('lastDeviceSaveIssue',ctx),'the save issue is recorded for Settings and retry ('+unreadable+')');
+ }
+});
+
+// #2397: a Can't whose time runs past 2 AM is cleared by the 2 AM reset with no
+// decision row of its own. The decision replay still projected the Can't until
+// its own minutes ran out, so the next push held sync with
+// unprojectable-decision-evidence until then. The board that already holds this
+// state is reopened from the device store too, as old saved boards are.
+test('RISK 2 AM reset (#2397): a Can’t the 2 AM reset clears before its own time ends still syncs, also after reopening',{timeout:60000},async t=>{
+ const {IDBFactory}=await import('fake-indexeddb');
+ const at=new Date(2026,9,16,1,45,0,0).getTime(),reset=new Date(2026,9,16,2,0,0,0).getTime();
+ const taskId='reset-cant-target',secondTaskId='reset-cant-second',benchmarkId='reset-cant-benchmark';
+ const initial=syncState({tasks:[syncTask(taskId,'Reset Can’t task'),syncTask(secondTaskId,'Second reset task'),syncTask(benchmarkId,'Reset benchmark')],
+  chain:[benchmarkId],candidateId:taskId,mode:'scan',passStartedAt:at-60000,passId:'reset-cant-pass',
+  settings:{horizonMin:60,thresholdPct:25,samples:250,cantMin:30,workedHours:8,theme:'system',scanMode:'descending'},
+  syncRev:4,syncAccount:'e@example.com',syncDirty:false});
+ const remote=JSON.parse(JSON.stringify(initial));
+ for(const key of ['syncRev','syncAccount','syncDirty','lastCloudServerAt','protectedBackupIds'])delete remote[key];
+ const h=makeSyncHarness({remote,rev:4,delayMs:5}),indexedDBProvider=new IDBFactory(),deviceDbName='reset-cant-2397-'+Date.now()+'-'+Math.random();
+ const cloudFactory=()=>{const CS=h.factory();CS.ready=false;return CS;};
+ const apps=[];
+ const close=async target=>{if(!target||target.closed2397)return;target.closed2397=true;
+  try{target.ctx.window.CloudSync.user=null;target.ctx.suspendCloudSync();vm.runInContext('clearTimeout(saveTimer);clearTimeout(cloudTimer);clearCloudRetry()',target.ctx);}catch{}
+  try{await target.ctx.window.ScannerDeviceStore?.close?.();}catch{}};
+ t.after(async()=>{for(const target of apps)await close(target);});
+ const app=await loadAppAtTime(at,{seedStorage:{[SYNC_STORE_KEY]:JSON.stringify(initial),[LOCAL_HEAD_KEY]:JSON.stringify(initial)},indexedDBProvider,deviceDbName,cloudSyncFactory:cloudFactory});apps.push(app);
+ await app.ctx.cloudPull();app.ctx.window.CloudSync.ready=false;
+ assert.equal(app.ctx.state.candidateId,taskId,'the scanner offers the task about to be marked');
+ app.ctx.onAction('cant',{dataset:{candidate:taskId,benchmark:benchmarkId}});
+ assert.equal(app.ctx.state.considered[taskId],'cant','the real scanner action marks Can’t at 01:45');
+ assert.ok(at+30*60000>reset,'the 30-minute Can’t would run past the 2 AM reset');
+ assert.equal(await app.ctx.persist(),true,'the Can’t is saved on the device');
+ app.ctx.window.CloudSync.ready=true;await app.ctx.cloudPull();await app.ctx.cloudPushNow();
+ await settleSavedViewPublication(app,h,'Can’t before the 2 AM reset');
+ assert.equal(app.ctx.window.CloudSync.errorCode,undefined,'the Can’t itself syncs');
+ assert.equal(h.remoteState().considered[taskId],'cant','the cloud has the Can’t');
+ app.ctx.window.CloudSync.ready=false;
+
+ const afterReset=reset+5*60000;
+ setFakeTime(app.ctx,afterReset);app.shim.window.dispatchEvent({type:'focus'});
+ assert.notEqual(app.ctx.state.passId,'reset-cant-pass','the 2 AM reset starts a new pass');
+ assert.equal(app.ctx.state.considered[taskId],undefined,'the 2 AM reset clears the Can’t before its own 30 minutes end');
+ assert.equal(await app.ctx.persist(),true,'the reset board is saved on the device');
+ app.ctx.window.CloudSync.ready=true;await app.ctx.cloudPull();await app.ctx.cloudPushNow();
+ await settleSavedViewPublication(app,h,'the 2 AM reset after a Can’t');
+ assert.equal(app.ctx.window.CloudSync.errorCode,undefined,'the next push after the reset is not held');
+ assert.equal(app.ctx.window.CloudSync.status==='error',false,'sync shows no error');
+ assert.equal(h.remoteState().passId,app.ctx.state.passId,'the cloud has the reset pass');
+ assert.equal(h.remoteState().considered[taskId],undefined,'the cloud has the Can’t cleared, as the board shows');
+ await close(app);
+
+ const reopened=await loadAppAtTime(afterReset+60000,{indexedDBProvider,deviceDbName,cloudSyncFactory:cloudFactory});apps.push(reopened);
+ assert.equal(reopened.ctx.state.considered[taskId],undefined,'the saved board reopens with the Can’t cleared');
+ reopened.ctx.window.CloudSync.ready=true;await reopened.ctx.cloudPull();await reopened.ctx.cloudPushNow();
+ await settleSavedViewPublication(reopened,h,'reopened board after the 2 AM reset');
+ assert.equal(reopened.ctx.window.CloudSync.errorCode,undefined,'the reopened board syncs without a hold');
+ assert.equal(h.remoteState().considered[taskId],undefined,'the cloud still has the Can’t cleared');
+});
+
+// #2504: a board with no account whose scanner answers are its own signed in
+// to an account whose cloud already holds a board with answers of its own.
+// Only an empty cloud witnessed those answers into the account, so every pull
+// named them another account's ("decision-account-mismatch") and the board
+// never synced. They join the account's history, witnessed as on a first
+// sign-in to an empty account, and both boards' tasks and answers are kept.
+test('RISK first sign-in with a no-account board: answers made here join an account whose cloud already holds a board, and sync reaches ok',async t=>{
+ const at=Date.parse('2026-12-17T15:00:00Z'),h=makeSyncHarness({remote:null,rev:0,delayMs:1}),apps=[];
+ t.after(()=>{for(const app of apps){app.shim.window.CloudSync&&(app.shim.window.CloudSync.user=null);vm.runInContext('clearCloudRetry();clearTimeout(cloudTimer);clearTimeout(saveTimer)',app.ctx);}});
+ const control=app=>({dataset:{candidate:app.ctx.state.candidateId,benchmark:app.ctx.state.chain.at(-1)}});
+ const answer=(app,kind)=>{const c=control(app);assert.ok(c.dataset.candidate,'a candidate is offered');app.ctx.onAction(kind,c);return c.dataset.candidate;};
+ const scannerAnswers=app=>(app.ctx.state.decisionEvents||[]).filter(row=>row.kind!=='current-choice').map(row=>row.id);
+ // The account's own board, answered and published from another device.
+ const other=await loadAppAtTime(at,{seed:2504,cloudSyncFactory:h.factory});apps.push(other);
+ await other.ctx.cloudPull();other.ctx.onAction('ok-quickstart',{});for(let i=0;i<12;i++)other.ctx.addTask('Cloud task '+i,false);
+ other.ctx.onAction('start-scan',{dataset:{mode:'descending'}});answer(other,'no');answer(other,'yes');
+ other.ctx.cloudPushNow();await settleSavedViewPublication(other,h,'the account board reaches the cloud');
+ const cloudAnswers=scannerAnswers(other);assert.ok(cloudAnswers.length>=2,'the cloud board holds answers of its own');
+ assert.ok(h.remoteState().decisionEvents.every(row=>row.account==='e@example.com'||row.kind==='current-choice'),'the cloud answers are the account\'s');
+ // This device: no account, its own tasks and real scanner answers.
+ setFakeTime(other.ctx,at+60000);
+ const here=await loadAppAtTime(at+60000,{seed:2505});apps.push(here);
+ here.ctx.onAction('ok-quickstart',{});for(let i=0;i<12;i++)here.ctx.addTask('Device task '+i,false);
+ here.ctx.onAction('start-scan',{dataset:{mode:'descending'}});const yesHere=answer(here,'yes');answer(here,'no');
+ const hereAnswers=scannerAnswers(here);assert.ok(hereAnswers.length>=2,'answers made here before sign-in');
+ assert.equal(here.ctx.state.syncAccount??null,null,'the board here has no account');
+ assert.ok(here.ctx.state.decisionEvents.some(row=>row.account===null),'the answers here belong to no account');
+ const learned=new Map(here.ctx.state.tasks.map(task=>[task.id,[task.mu,task.sigma]]));
+ assert.ok(learned.get(yesHere)[1]<vm.runInContext('PRIOR_SIGMA',here.ctx),'the Yes made here taught the ranking');
+ await here.ctx.persist();
+ // The real sign-in: the account's backend arrives and announces itself.
+ const CS=here.shim.window.CloudSync=h.factory();here.shim.window.dispatchEvent({type:'cloudsync'});
+ await here.ctx.cloudPull();here.ctx.cloudPushNow();await syncSettle(60);
+ assert.equal(CS.errorCode||null,null,'sync is not held: '+CS.errorCode);
+ await settleSavedViewPublication(here,h,'the board here reaches the account\'s cloud');
+ assert.equal(here.ctx.state.syncAccount,'e@example.com');
+ const titles=here.ctx.state.tasks.map(task=>task.title);
+ for(let i=0;i<12;i++){assert.ok(titles.includes('Cloud task '+i),'the cloud task '+i+' is on the board');assert.ok(titles.includes('Device task '+i),'the device task '+i+' is on the board');}
+ const kept=new Set(scannerAnswers(here)),remote=new Set(h.remoteState().decisionEvents.map(row=>row.id));
+ for(const id of [...hereAnswers,...cloudAnswers]){assert.ok(kept.has(id),'answer '+id+' is kept on the board');assert.ok(remote.has(id),'answer '+id+' reaches the account\'s cloud');}
+ assert.ok(here.ctx.state.decisionBaseline.inheritance.some(row=>row.sourceAccount===null&&row.targetAccount==='e@example.com'&&hereAnswers.every(id=>row.facts.some(fact=>fact.id===id))),'the answers made here are witnessed into the account');
+ // The cloud copy wins the current pass (its chain and offer); what the
+ // answers here taught the ranking is kept on this board's own tasks.
+ assert.equal(JSON.stringify([here.ctx.state.passId,here.ctx.state.chain]),JSON.stringify([other.ctx.state.passId,other.ctx.state.chain]),'the account\'s cloud copy keeps its current scan');
+ for(const [id,rating] of learned)assert.deepEqual([here.ctx.state.tasks.find(task=>task.id===id).mu,here.ctx.state.tasks.find(task=>task.id===id).sigma],rating,'the ranking the answers here taught is kept for '+id);
+ // The account's other device then syncs the joined board without a hold.
+ await other.ctx.cloudPull();other.ctx.cloudPushNow();await settleSavedViewPublication(other,h,'the other device takes the joined board');
+ assert.equal(other.ctx.window.CloudSync.errorCode||null,null,'the other device is not held');
+ for(const id of hereAnswers)assert.ok(scannerAnswers(other).includes(id),'the other device has answer '+id);
+});
+
+// #2504: the same first sign-in when the account's cloud board holds tasks but
+// no answers yet (no decision baseline to join): the answers made here become
+// the account's first history, and the cloud's tasks are kept.
+test('RISK first sign-in with a no-account board: answers made here sync into an account whose cloud board has tasks but no answers',async t=>{
+ const at=Date.parse('2026-12-17T16:00:00Z'),apps=[];
+ const cloud=syncState({tasks:Array.from({length:6},(_,i)=>syncTask('cloud-'+i,'Cloud task '+i)),syncAccount:'e@example.com',syncRev:3,syncDirty:false,updatedAt:at-HOUR});
+ delete cloud.syncAccount;delete cloud.syncRev;delete cloud.syncDirty;
+ const h=makeSyncHarness({remote:cloud,rev:3,delayMs:1});
+ t.after(()=>{for(const app of apps){app.shim.window.CloudSync&&(app.shim.window.CloudSync.user=null);vm.runInContext('clearCloudRetry();clearTimeout(cloudTimer);clearTimeout(saveTimer)',app.ctx);}});
+ assert.equal(h.remoteState().decisionBaseline,undefined,'the cloud board has no answers');
+ const here=await loadAppAtTime(at,{seed:2506});apps.push(here);
+ here.ctx.onAction('ok-quickstart',{});for(let i=0;i<12;i++)here.ctx.addTask('Device task '+i,false);
+ here.ctx.onAction('start-scan',{dataset:{mode:'descending'}});
+ const control=()=>({dataset:{candidate:here.ctx.state.candidateId,benchmark:here.ctx.state.chain.at(-1)}});
+ here.ctx.onAction('yes',control());here.ctx.onAction('no',control());
+ const hereAnswers=here.ctx.state.decisionEvents.filter(row=>row.kind!=='current-choice').map(row=>row.id);assert.ok(hereAnswers.length>=2);
+ assert.equal(here.ctx.state.syncAccount??null,null);await here.ctx.persist();
+ const CS=here.shim.window.CloudSync=h.factory();here.shim.window.dispatchEvent({type:'cloudsync'});
+ await here.ctx.cloudPull();here.ctx.cloudPushNow();await syncSettle(60);
+ assert.equal(CS.errorCode||null,null,'sync is not held: '+CS.errorCode);
+ await settleSavedViewPublication(here,h,'the board here reaches the account\'s cloud');
+ const titles=here.ctx.state.tasks.map(task=>task.title);
+ for(let i=0;i<6;i++)assert.ok(titles.includes('Cloud task '+i),'the cloud task '+i+' is on the board');
+ for(let i=0;i<12;i++)assert.ok(titles.includes('Device task '+i),'the device task '+i+' is on the board');
+ const remote=new Set(h.remoteState().decisionEvents.map(row=>row.id));
+ for(const id of hereAnswers)assert.ok(remote.has(id),'answer '+id+' reaches the account\'s cloud');
+ assert.ok(here.ctx.state.decisionBaseline.inheritance.some(row=>row.sourceAccount===null&&hereAnswers.every(id=>row.facts.some(fact=>fact.id===id))),'the answers made here are witnessed into the account');
+});
+
+// #2504 safeguard: only answers that belong to no account join at a first
+// sign-in. A board here with no account that still holds another account's
+// answers is not that board's own history: it stays held, by name, with the
+// cloud and the board here unchanged, rather than being given to this account.
+test('RISK first sign-in with a no-account board: another account’s answers on it are never given to the account signed in to',async t=>{
+ const source=await decisionRecoveryApp146('other@example.com');t.after(()=>{source.ctx.window.CloudSync.user=null;vm.runInContext('clearCloudRetry();clearTimeout(cloudTimer)',source.ctx);});
+ const board=JSON.parse(JSON.stringify(source.ctx.state));delete board.syncAccount;delete board.syncIdentity;delete board.syncRev;delete board.decisionBase;delete board.syncRecords;
+ assert.equal(board.decisionBaseline.account,'other@example.com');assert.ok(board.decisionEvents.every(row=>row.account==='other@example.com'));
+ const raw=JSON.stringify(board),cloud=syncState({tasks:[syncTask('cloud-0','Cloud task 0')],updatedAt:Date.now()-HOUR}),h=makeSyncHarness({remote:cloud,rev:2,delayMs:1});
+ const app=await loadApp({seedStorage:{[SYNC_STORE_KEY]:raw,[LOCAL_HEAD_KEY]:raw}});
+ t.after(()=>{app.shim.window.CloudSync&&(app.shim.window.CloudSync.user=null);vm.runInContext('clearCloudRetry();clearTimeout(cloudTimer);clearTimeout(saveTimer)',app.ctx);});
+ assert.equal(app.ctx.state.syncAccount??null,null,'the board here has no account');
+ const events=JSON.stringify(app.ctx.state.decisionEvents),cloudBefore=h.doc.payload;
+ const CS=app.shim.window.CloudSync=h.factory();app.shim.window.dispatchEvent({type:'cloudsync'});
+ await app.ctx.cloudPull();app.ctx.cloudPushNow();await syncSettle(40);
+ assert.equal(CS.errorCode,'decision-account-mismatch','the hold names why');
+ assert.equal(h.doc.payload,cloudBefore,'the account\'s cloud is unchanged');
+ assert.equal(JSON.stringify(app.ctx.state.decisionEvents),events,'the answers here are unchanged');
+ assert.equal(app.ctx.state.decisionBaseline.account,'other@example.com','the answers here keep their own account');
+ assert.equal(app.ctx.state.decisionBaseline.inheritance,undefined,'nothing witnessed them into the account signed in to');
+});
+
+// #2504 safeguard: the answers here join only a cloud board whose own history
+// this app can read as the account's. A cloud board whose answers name
+// another account is held by name, as before, with nothing witnessed or sent.
+test('RISK first sign-in with a no-account board: a cloud board whose history is not the account’s stays held by name',async t=>{
+ const source=await decisionRecoveryApp146('other@example.com');t.after(()=>{source.ctx.window.CloudSync.user=null;vm.runInContext('clearCloudRetry();clearTimeout(cloudTimer)',source.ctx);});
+ const cloud=JSON.parse(JSON.stringify(source.ctx.state));for(const key of ['syncAccount','syncIdentity','syncRev','syncDirty','decisionBase','syncRecords'])delete cloud[key];
+ assert.equal(cloud.decisionBaseline.account,'other@example.com');
+ const h=makeSyncHarness({remote:cloud,rev:5,delayMs:1}),at=Date.now(),here=await loadAppAtTime(at,{seed:2507});
+ t.after(()=>{here.shim.window.CloudSync&&(here.shim.window.CloudSync.user=null);vm.runInContext('clearCloudRetry();clearTimeout(cloudTimer);clearTimeout(saveTimer)',here.ctx);});
+ here.ctx.onAction('ok-quickstart',{});for(let i=0;i<12;i++)here.ctx.addTask('Device task '+i,false);
+ here.ctx.onAction('start-scan',{dataset:{mode:'descending'}});here.ctx.onAction('yes',{dataset:{candidate:here.ctx.state.candidateId,benchmark:here.ctx.state.chain.at(-1)}});
+ assert.ok(here.ctx.state.decisionEvents.some(row=>row.account===null));await here.ctx.persist();
+ const cloudBefore=h.doc.payload,events=JSON.stringify(here.ctx.state.decisionEvents);
+ const CS=here.shim.window.CloudSync=h.factory();here.shim.window.dispatchEvent({type:'cloudsync'});
+ await here.ctx.cloudPull();here.ctx.cloudPushNow();await syncSettle(40);
+ assert.equal(CS.errorCode,'decision-account-mismatch','the hold names why');
+ assert.equal(h.doc.payload,cloudBefore,'the cloud is unchanged');
+ assert.equal(JSON.stringify(here.ctx.state.decisionEvents),events,'the answers here are unchanged');
+});
+
+// #2504 specialist review B2: the join was saved before it was checked. A
+// board with no account that restored an old file of the account's tasks,
+// exported before any answer, then answered those same tasks here. The
+// account's cloud baseline already rates them, so what the answers here taught
+// them cannot be represented in it. The join rewrote this board's baseline to
+// name the account while its answers name none, and sync was then held on
+// every pull ("unrepresented-legacy-learning", then
+// "unprojectable-decision-evidence"), so neither this account nor an empty one
+// could take the board. The join is now decided on a copy and checked first:
+// here it is not made, and the board stays exactly as it was, held by the
+// released "decision-account-mismatch", as before #2504.
+test('RISK first sign-in with a no-account board: answers here on tasks the account’s cloud already rates change nothing on the board, keep the released hold and still sync into another account’s empty cloud',async t=>{
+ const ACCOUNT='e@example.com',h=makeSyncHarness({remote:null,rev:0,delayMs:1}),apps=[];
+ t.after(async()=>{for(const app of apps){app.shim.window.CloudSync&&(app.shim.window.CloudSync.user=null);vm.runInContext('clearCloudRetry();clearTimeout(cloudTimer);clearTimeout(saveTimer)',app.ctx);await app.dispose?.();}});
+ const control=app=>({dataset:{candidate:app.ctx.state.candidateId,benchmark:app.ctx.state.chain.at(-1)}});
+ const answer=(app,kind)=>{const c=control(app);assert.ok(c.dataset.candidate,'a candidate is offered');app.ctx.onAction(kind,c);return c.dataset.candidate;};
+ // Device A, signed in: 12 tasks, a board file exported before any answer.
+ const a=await loadApp({seed:2513,cloudSyncFactory:h.factory});apps.push(a);
+ await a.ctx.cloudPull();a.ctx.onAction('ok-quickstart',{});for(let i=0;i<12;i++)a.ctx.addTask('Account task '+i,false);
+ const file=a.ctx.currentBoardExportPayload(),exported=JSON.parse(file);
+ assert.equal(exported.decisionBaseline,undefined,'fixture: the file has no decision baseline');
+ assert.equal((exported.decisionEvents||[]).length,0,'fixture: the file has no answers');
+ // A then answers, so the account's cloud baseline rates those tasks.
+ a.ctx.onAction('start-scan',{dataset:{mode:'descending'}});answer(a,'no');answer(a,'yes');
+ a.ctx.cloudPushNow();await settleSavedViewPublication(a,h,'device A publishes its answers');
+ const rated=new Set(h.remoteState().decisionBaseline?.ratings.map(row=>row.taskId));
+ assert.ok(exported.tasks.every(task=>rated.has(task.id)),'fixture: the account\'s cloud baseline rates every task of the file');
+ // Device B, signed out, a board with no account: restores the file.
+ const {IDBFactory}=await import('fake-indexeddb'),backend=h.factory();
+ Object.assign(backend,{user:null,status:'signed-out',errorStage:null,errorCode:null});
+ const seed=syncState({tasks:[syncTask('b2-own-2513','Device B task')],updatedAt:Date.now()-HOUR});
+ const b=await loadBackupFileFixtureApp({seedStorage:{[SYNC_STORE_KEY]:JSON.stringify(seed)},indexedDBProvider:new IDBFactory(),deviceDbName:'b2-first-sign-in-2513-'+Date.now(),cloudSyncFactory:()=>backend});apps.push(b);
+ await prepareBackupFileFixtureSource(b);
+ assert.equal(await pasteIntoRestore2247(b,file),true,'Restore previews the file: '+b.shim.document.getElementById('toast').textContent);
+ assert.equal(await b.ctx.onAction('confirm-file-restore',{}),true,'Restore applies it: '+b.shim.document.getElementById('toast').textContent);
+ assert.equal(b.ctx.state.syncAccount??null,null,'the restored board still has no account');
+ // B answers five times on those tasks, then signs in to the same account.
+ b.ctx.onAction('start-scan',{dataset:{mode:'descending'}});
+ for(const kind of ['yes','no','yes','no','yes'])answer(b,kind);
+ const answered=b.ctx.state.decisionEvents.filter(row=>row.kind!=='current-choice');
+ assert.ok(answered.length>=5&&answered.every(row=>row.account===null),'five answers here, made with no account');
+ assert.ok(answered.some(row=>[row.winnerId,row.loserId,row.candidateId,row.benchmarkId,row.taskId].some(id=>rated.has(id))),'fixture: the answers here touch tasks the cloud baseline rates');
+ assert.equal(b.ctx.state.decisionBaseline?.account??null,null,'fixture: the baseline here names no account');
+ assert.equal(await b.ctx.persist(),true,'the answers are saved on the device');
+ const before=JSON.stringify(b.ctx.state),cloudBefore=h.doc.payload,cloudRev=h.doc.rev;
+ const kindsBefore=(await b.ctx.window.ScannerDeviceStore.listBackups()).filter(row=>row.kind==='before-decision-inheritance').length;
+ backend.user=ACCOUNT;backend.status='ok';
+ for(const pull of ['first','later']){
+  await b.ctx.cloudPull();b.ctx.cloudPushNow();await syncSettle(40);
+  const state=b.ctx.state,saved=JSON.parse((await b.ctx.window.ScannerDeviceStore.readHead()).payload);
+  assert.equal(state.decisionBaseline?.account??null,null,'the '+pull+' pull leaves the baseline here naming no account, as its answers do');
+  assert.equal(saved.decisionBaseline?.account??null,null,'the board saved on the device after the '+pull+' pull has a baseline that names no account');
+  assert.equal(backend.errorCode,'decision-account-mismatch','the '+pull+' pull keeps the released hold: '+backend.errorCode);
+  assert.equal(JSON.stringify(state),before,'the board here is unchanged after the '+pull+' pull');
+  assert.equal(h.doc.payload,cloudBefore,'the account\'s cloud is unchanged after the '+pull+' pull');
+  assert.equal(h.doc.rev,cloudRev,'the account\'s cloud revision is unchanged after the '+pull+' pull');
+ }
+ assert.equal((await b.ctx.window.ScannerDeviceStore.listBackups()).filter(row=>row.kind==='before-decision-inheritance').length,kindsBefore,'no join was prepared: nothing was saved for one');
+ assert.equal(vm.runInContext('decisionEvidenceIssue(state,null)',b.ctx),null,'the board can still be taken into an empty account');
+ // Independent review of B2: as on the release base, an ordinary later save
+ // and then this board's first sign-in to another account, whose cloud is
+ // empty, sync: the held join left nothing on the board to stop it.
+ b.ctx.addTask('A later task here',false);assert.equal(await b.ctx.persist(),true,'an ordinary later save');
+ backend.user=null;backend.status='signed-out';
+ const empty=makeSyncHarness({remote:null,rev:0,delayMs:1}),other=b.shim.window.CloudSync=empty.factory();other.user='b@example.com';
+ b.shim.window.dispatchEvent({type:'cloudsync'});
+ await b.ctx.cloudPull();b.ctx.cloudPushNow();await syncSettle(60);
+ assert.equal(other.errorCode||null,null,'the first sign-in to an account with an empty cloud is not held: '+other.errorCode);
+ await settleSavedViewPublication(b,empty,'the board reaches the other account\'s empty cloud');
+ assert.equal(b.ctx.state.syncAccount,'b@example.com','the board takes the other account');
+ const sent=new Set(empty.remoteState().decisionEvents.map(row=>row.id));
+ for(const row of answered)assert.ok(sent.has(row.id),'answer '+row.id+' reaches the other account\'s cloud');
+ assert.equal(h.doc.payload,cloudBefore,'the first account\'s cloud is still unchanged');
+});
+
+// #2504 independent review B3: the join was checked against this board's own
+// checks only, not the cloud copy's, which follow it. An account whose cloud
+// board holds one answer row this app version cannot read (a newer app's row
+// kind, or damaged data) is held after the join, as on the release base, but
+// the join had already rewritten this board's baseline to name that account,
+// and the next save stored it. A later first sign-in to another account with
+// an empty cloud was then held ("unprojectable-decision-evidence") where the
+// base syncs. The join is now made only when the cloud copy's checks pass too.
+test('RISK first sign-in with a no-account board: a cloud board with an answer this app can’t read changes nothing on the board, keeps the released hold and still lets it sync into another account’s empty cloud',async t=>{
+ const at=Date.parse('2026-12-17T15:00:00Z'),h=makeSyncHarness({remote:null,rev:0,delayMs:1}),apps=[];
+ t.after(()=>{for(const app of apps){app.shim.window.CloudSync&&(app.shim.window.CloudSync.user=null);vm.runInContext('clearCloudRetry();clearTimeout(cloudTimer);clearTimeout(saveTimer)',app.ctx);}});
+ const control=app=>({dataset:{candidate:app.ctx.state.candidateId,benchmark:app.ctx.state.chain.at(-1)}});
+ const answer=(app,kind)=>{const c=control(app);assert.ok(c.dataset.candidate,'a candidate is offered');app.ctx.onAction(kind,c);return c.dataset.candidate;};
+ // The account's own board, answered and published from another device.
+ const other=await loadAppAtTime(at,{seed:2504,cloudSyncFactory:h.factory});apps.push(other);
+ await other.ctx.cloudPull();other.ctx.onAction('ok-quickstart',{});for(let i=0;i<12;i++)other.ctx.addTask('Cloud task '+i,false);
+ other.ctx.onAction('start-scan',{dataset:{mode:'descending'}});answer(other,'no');answer(other,'yes');
+ other.ctx.cloudPushNow();await settleSavedViewPublication(other,h,'the account board reaches the cloud');
+ // A newer app's answer row, which this app cannot read, lands in that cloud.
+ const remote=h.remoteState();assert.ok(remote.decisionBaseline,'fixture: the cloud board has a decision baseline');
+ remote.decisionEvents=[...(remote.decisionEvents||[]),{v:9,id:'future-row-1',kind:'future-kind',account:'e@example.com',at:at+1000}];
+ h.writeBehindBack(remote);
+ setFakeTime(other.ctx,at+60000);
+ // This device: no account, its own tasks and answers, none on the cloud's tasks.
+ const here=await loadAppAtTime(at+60000,{seed:2505});apps.push(here);
+ here.ctx.onAction('ok-quickstart',{});for(let i=0;i<12;i++)here.ctx.addTask('Device task '+i,false);
+ here.ctx.onAction('start-scan',{dataset:{mode:'descending'}});answer(here,'yes');answer(here,'no');
+ const answered=here.ctx.state.decisionEvents.filter(row=>row.kind!=='current-choice');
+ assert.ok(answered.length>=2&&answered.every(row=>row.account===null),'answers made here, with no account');
+ assert.equal(here.ctx.state.decisionBaseline?.account??null,null,'fixture: the baseline here names no account');
+ assert.equal(await here.ctx.persist(),true,'the answers are saved on the device');
+ const before=JSON.stringify(here.ctx.state),storedBefore=here.shim.localStorage.getItem(SYNC_STORE_KEY),cloudBefore=h.doc.payload,cloudRev=h.doc.rev;
+ const joinsPrepared=()=>here.ctx.readLocalBackups().filter(row=>row.kind==='before-decision-inheritance').length,preparedBefore=joinsPrepared();
+ // The real sign-in, then a later pull.
+ const CS=here.shim.window.CloudSync=h.factory();here.shim.window.dispatchEvent({type:'cloudsync'});
+ for(const pull of ['first','later']){
+  await here.ctx.cloudPull();here.ctx.cloudPushNow();await syncSettle(60);
+  assert.equal(CS.errorCode,'unsupported-decision-evidence','the '+pull+' pull keeps the released hold: '+CS.errorCode);
+  assert.equal(here.ctx.state.decisionBaseline?.account??null,null,'the '+pull+' pull leaves the baseline here naming no account, as its answers do');
+  assert.equal(here.ctx.state.decisionBaseline?.inheritance,undefined,'the '+pull+' pull witnesses nothing into the account');
+  assert.equal(JSON.stringify(here.ctx.state),before,'the board here is unchanged after the '+pull+' pull');
+  assert.equal(here.shim.localStorage.getItem(SYNC_STORE_KEY),storedBefore,'the board saved on the device is unchanged after the '+pull+' pull');
+  assert.equal(h.doc.payload,cloudBefore,'the account\'s cloud is unchanged after the '+pull+' pull');
+  assert.equal(h.doc.rev,cloudRev,'the account\'s cloud revision is unchanged after the '+pull+' pull');
+ }
+ assert.equal(joinsPrepared(),preparedBefore,'no join was prepared: nothing was saved for one');
+ // As on the release base, an ordinary later save, then this board's first
+ // sign-in to another account, whose cloud is empty, syncs.
+ here.ctx.addTask('A later task here',false);assert.equal(await here.ctx.persist(),true,'an ordinary later save');
+ const raw=here.shim.localStorage.getItem(SYNC_STORE_KEY);
+ assert.equal(JSON.parse(raw).decisionBaseline?.account??null,null,'the saved board\'s baseline names no account');
+ const empty=makeSyncHarness({remote:null,rev:0,delayMs:1});
+ const later=await loadAppAtTime(at+120000,{seed:2506,seedStorage:{[SYNC_STORE_KEY]:raw,[LOCAL_HEAD_KEY]:raw},cloudSyncFactory:()=>{const B=empty.factory();B.user='b@example.com';return B;}});apps.push(later);
+ await later.ctx.cloudPull();later.ctx.cloudPushNow();await syncSettle(60);
+ const B=later.shim.window.CloudSync;
+ assert.equal(B.errorCode||null,null,'the first sign-in to an account with an empty cloud is not held: '+B.errorCode);
+ await settleSavedViewPublication(later,empty,'the board reaches the other account\'s empty cloud');
+ assert.equal(later.ctx.state.syncAccount,'b@example.com','the board takes the other account');
+ const sent=new Set(empty.remoteState().decisionEvents.map(row=>row.id));
+ for(const row of answered)assert.ok(sent.has(row.id),'answer '+row.id+' reaches the other account\'s cloud');
+ assert.equal(h.doc.payload,cloudBefore,'the first account\'s cloud is still unchanged');
+});
+
+// #2504: Help says what a first sign-in does with a board that has no account
+// when the account's cloud already holds a board, as the tests above exercise,
+// and the December 17 notes say the hold is gone.
+test('RISK first sign-in with a no-account board: Help and the notes say the answers join the account and the cloud copy keeps its scan',()=>{
+ const answer=html.match(/<dt>What happens when I sign in with a board that has no account\?<\/dt><dd>([^<]*)<\/dd>/)?.[1]||'';
+ assert.match(answer,/the answers you made on this device join the account’s history/,'Help says the answers join the account');
+ assert.match(answer,/tasks from both are kept/,'Help says both boards\' tasks are kept');
+ assert.match(answer,/The scan in progress comes from the account’s cloud copy\./,'Help says only the scan comes from the cloud copy');
+ assert.match(answer,/A board that still holds another account’s answers isn’t synced, and nothing is changed\./,'Help gives the limit');
+ // #2504 review B2: the case the test "answers here on tasks the account’s
+ // cloud already rates ..." exercises: no join, the board and the cloud
+ // unchanged, sync held.
+ assert.match(answer,/The same goes for a board whose answers here changed the ranking of tasks the account’s cloud board already ranks, as after restoring a file from that account: it isn’t synced, and nothing is changed\./,'Help gives the limit for tasks the cloud already ranks');
+ assert.ok(answer.split(/\s+/).length<=130,'the answer stays within the 130-word limit');
+ const current=html.match(/<template id="appChangelogCurrent">([\s\S]*?)<\/template>/)?.[1]||'';
+ const day=current.match(/<h3>December 17, 2026<\/h3><ul>([\s\S]*?)<\/ul>/)?.[1]||'';
+ assert.match(day,/<li>Signing in from a board with no account that has answers of its own, to an account whose cloud already holds a board, no longer holds sync\./,'the notes name the fix');
+ const bullet=day.match(/<li>Signing in from a board with no account[^<]*<\/li>/)?.[0]||'';
+ assert.match(bullet,/Sync is still held, with nothing changed, when answers made on this device changed the ranking of tasks the cloud board already ranks, as after restoring a file from that account\.<\/li>$/,'the notes give the limit for tasks the cloud already ranks');
 });

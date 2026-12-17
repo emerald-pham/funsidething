@@ -31871,6 +31871,42 @@ test('Firestore rules: change records are owner-only, append-only and immutable,
  }finally{await env.cleanup();}
 });
 
+// #2512: the rules let a removed record be created again once the counter has
+// moved on, so the app's own send keeps a record whose reply was lost from
+// coming back under a new number: sent again, it only asks for the record.
+test('RISK Firestore rules: a change record whose reply was lost is not created again by its next send after a full copy included it, the cloud removed it and the counter moved on',{skip:!process.env.FIRESTORE_EMULATOR_HOST},async()=>{
+ const {initializeTestEnvironment}=await import('@firebase/rules-unit-testing');
+ const F=await import('firebase/firestore');
+ const env=await initializeTestEnvironment({projectId:'demo-change-records-2512',firestore:{rules:fs.readFileSync(path.join(__dirname,'firestore.rules'),'utf8')}});
+ const handles=[];
+ try{
+  const owner=env.authenticatedContext('owner').firestore(),next=await decisionBackend146(decisionCandidate146(),owner,F);handles.push(next);
+  const parts='{"v":1,"before":{},"after":{}}',board=label=>JSON.stringify({tasks:[{id:'kept',title:label,done:false}]});
+  const stored=async path=>{let data=null;await env.withSecurityRulesDisabled(async context=>{data=(await F.getDoc(F.doc(context.firestore(),path))).data()??null;});return data;};
+  const published=await next.CS.push(board('first'),1,0);
+  assert.equal(published?.ok,true,'positive control: a full copy publishes');
+  const lost=await next.CS.appendChangeRecord({id:'lost-reply-2512',parts});
+  assert.deepEqual([lost.ok,lost.seq],[true,1],'positive control: the record is created as number 1 (its reply is the one lost)');
+  for(let wait=0;!(next.CS.heardChangeRecords()||[]).some(row=>row.seq===1)&&wait<200;wait++)await new Promise(resolve=>setTimeout(resolve,10));
+  const including=await next.CS.push(board('including it'),2,published.rev,null,{includedSeq:1});
+  assert.equal(including?.ok,true,'positive control: a full copy that includes it publishes');
+  assert.equal((await stored('users/owner')).includedSeq,1,'positive control: and names it');
+  if(await stored('users/owner/changeRecords/lost-reply-2512'))await F.deleteDoc(F.doc(owner,'users/owner/changeRecords/lost-reply-2512'));
+  assert.equal(await stored('users/owner/changeRecords/lost-reply-2512'),null,'positive control: the cloud removed it');
+  const other=await next.CS.appendChangeRecord({id:'later-answer-2512',parts});
+  assert.deepEqual([other.ok,other.seq],[true,2],'positive control: the counter moved on with a later record');
+  const again=await next.CS.appendChangeRecord({id:'lost-reply-2512',parts,confirmOnly:true});
+  assert.equal(again.absent,true,'the next send finds the record gone: '+JSON.stringify(again));
+  assert.equal(await stored('users/owner/changeRecords/lost-reply-2512'),null,'and does not create it again');
+  assert.deepEqual(await stored('users/owner/changeLog/head'),{seq:2,lastId:'later-answer-2512'},'the counter does not move for it');
+  const kept=await next.CS.appendChangeRecord({id:'later-answer-2512',parts,confirmOnly:true});
+  assert.deepEqual([kept.ok,kept.seq],[true,2],'a record still in the cloud keeps the number it has');
+  // Why the app has to: the rules take a plain send of the removed record as a new one.
+  const plain=await next.CS.appendChangeRecord({id:'lost-reply-2512',parts});
+  assert.deepEqual([plain.ok,plain.seq],[true,3],'positive control: the rules let a plain send create the removed record again under a new number');
+ }finally{for(const handle of handles)await handle.drain();await env.cleanup();}
+});
+
 test('RISK SCALABLE LOCAL BOARD: a multi-megabyte legacy board migrates without rewriting source bytes and survives edit Undo and offline reload',async()=>{
  const {indexedDB}=await import('fake-indexeddb');
  const dbName='chain-scanner-app-large-'+Date.now()+'-'+Math.random();
