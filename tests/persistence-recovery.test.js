@@ -22792,7 +22792,7 @@ test('RISK answer shows first (#2484): signed in on the large board, after ten Y
 // ordinary edit still waiting out its 350 ms save debounce was lost when the
 // page was hidden first. Hiding the page now saves it at once. The debounce
 // timer here is trapped and never fires, as on a page that is closed.
-async function hiddenPageSave2508(t,{device}){
+async function hiddenPageSave2508(t,{device,events=['visibilitychange','pagehide']}){
  const {IDBFactory}=await import('fake-indexeddb');
  const app=await loadApp(device?{indexedDBProvider:new IDBFactory()}:{}),{ctx,shim}=app,title='Renamed just before closing';
  if(device)await fixtureDeadline(async wait=>{while(vm.runInContext('automaticCloudFallbackBootCapturePending',ctx))await wait();},'device startup completes');
@@ -22805,11 +22805,30 @@ async function hiddenPageSave2508(t,{device}){
  vm.runInContext('state.tasks[0].title='+JSON.stringify(title)+';commit();',ctx);
  assert.ok(trapped.length>0,'positive control: the edit waits on its save debounce');
  await flush();assert.equal((await saved()).includes(title),false,'positive control: the edit is not saved yet');
- shim.document.hidden=true;shim.document.dispatchEvent({type:'visibilitychange'});shim.window.dispatchEvent({type:'pagehide'});
- await fixtureDeadline(async wait=>{while(!(await saved()).includes(title))await wait(10);},'hiding the page saves the edit still waiting out its debounce',3000);
+ shim.document.hidden=true;
+ if(events.includes('visibilitychange'))shim.document.dispatchEvent({type:'visibilitychange'});
+ if(events.includes('pagehide'))shim.window.dispatchEvent({type:'pagehide'});
+ await fixtureDeadline(async wait=>{while(!(await saved()).includes(title))await wait(10);},'hiding the page ('+events.join(' and ')+') saves the edit still waiting out its debounce',3000);
 }
 test('RISK hidden page saves (#2508): hiding the page saves an ordinary edit still waiting out its save debounce, in browser storage',{timeout:60000},t=>hiddenPageSave2508(t,{device:false}));
 test('RISK hidden page saves (#2508): hiding the page saves an ordinary edit still waiting out its save debounce, on the device store',{timeout:60000},t=>hiddenPageSave2508(t,{device:true}));
+// #2508 review: browsers differ in which of the two events a closing page
+// gets (a swiped-away mobile tab may see only visibilitychange; a desktop tab
+// closed while shown only pagehide), so each alone must start the save.
+test('RISK hidden page saves (#2508): visibilitychange alone saves an edit still waiting out its save debounce',{timeout:60000},t=>hiddenPageSave2508(t,{device:false,events:['visibilitychange']}));
+test('RISK hidden page saves (#2508): pagehide alone saves an edit still waiting out its save debounce',{timeout:60000},t=>hiddenPageSave2508(t,{device:false,events:['pagehide']}));
+// #2508 review: with no edit waiting on the debounce, hiding the page asks
+// for no device save, so a page hidden and shown repeatedly does no extra work.
+test('RISK hidden page saves (#2508): hiding a page with no edit waiting asks for no device save',{timeout:60000},async()=>{
+ const {ctx,shim}=await loadApp();
+ ctx.addTask('Saved task');assert.equal(await ctx.persist(),true,'positive control: the task is saved');
+ await fixtureDeadline(async wait=>{while(vm.runInContext('saveTimer!==null||deviceSaveLane.busy()',ctx))await wait(10);},'the Add’s own debounced save settles',3000);
+ assert.equal(vm.runInContext('saveTimer',ctx),null,'positive control: no save is waiting');
+ vm.runInContext('globalThis.requests2508=0;const request2508=deviceSaveLane.request;deviceSaveLane.request=(...args)=>{globalThis.requests2508++;return request2508.apply(deviceSaveLane,args);};',ctx);
+ shim.document.hidden=true;shim.document.dispatchEvent({type:'visibilitychange'});shim.window.dispatchEvent({type:'pagehide'});
+ await flush();
+ assert.equal(vm.runInContext('globalThis.requests2508',ctx),0,'hiding the page asks for no device save');
+});
 
 // #2511: in browser storage, a protected head copy the app cannot read was
 // ignored when the board opened, then refused every save as if another tab
@@ -23090,7 +23109,7 @@ test('RISK first sign-in with a no-account board: Help and the notes say the ans
  const answer=html.match(/<dt>What happens when I sign in with a board that has no account\?<\/dt><dd>([^<]*)<\/dd>/)?.[1]||'';
  assert.match(answer,/the answers you made on this device join the account’s history/,'Help says the answers join the account');
  assert.match(answer,/tasks from both are kept/,'Help says both boards\' tasks are kept');
- assert.match(answer,/the account’s cloud copy keeps its current scan/,'Help says the cloud copy wins the scan');
+ assert.match(answer,/The scan in progress comes from the account’s cloud copy\./,'Help says only the scan comes from the cloud copy');
  assert.match(answer,/A board that still holds another account’s answers isn’t synced, and nothing is changed\./,'Help gives the limit');
  // #2504 review B2: the case the test "answers here on tasks the account’s
  // cloud already rates ..." exercises: no join, the board and the cloud
