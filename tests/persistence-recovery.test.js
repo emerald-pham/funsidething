@@ -4603,6 +4603,9 @@ test('RISK saved view broken-board status: configured cloud changes remain visib
      cloud:{configured:window.CloudSync?.configured,ready:window.CloudSync?.ready,status:window.CloudSync?.status,events:window.__cloudsyncEvents},
      theme:document.documentElement.dataset.theme,colorScheme:getComputedStyle(document.documentElement).colorScheme,paint:{rootBackground:getComputedStyle(document.documentElement).backgroundColor,bodyBackground:getComputedStyle(document.body).backgroundColor,bodyColor:getComputedStyle(document.body).color,panelBackground:panel?getComputedStyle(panel).backgroundColor:null,panelColor:panel?getComputedStyle(panel).color:null},viewport:{width:innerWidth,height:innerHeight}};
    });
+   // The scenery script sets the scene tint the panels mix in once its spawn rates load, independent of
+   // cloud status; the paint baseline is taken after that so a later difference can only come from the status change.
+   await view.page.waitForFunction(()=>document.documentElement.style.getPropertyValue('--scene-tint')!=='',null,{timeout:10000});
    const naturalOpening=await snapshot();
    if(process.env.SAVED_VIEW_ARTIFACT_DIR)await capture('natural-syncing');
    await view.page.addStyleTag({content:'.syncbtn{font-size:18px!important}.topbtns [data-act="settings"],.topbtns .ghost:last-child{font-size:19.5px!important}'});
